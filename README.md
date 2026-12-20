@@ -1,0 +1,74 @@
+# nf — Nftables 端口转发管理
+
+nftables 内核级端口转发的一键管理脚本（TUI）。纯 bash 单文件，无守护进程、无额外二进制，规则一条条存文件，渲染成 nft 规则交给内核 conntrack 完成转发。
+
+## 一键安装
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/nf/main/install.sh | sudo bash
+```
+
+安装脚本会：缺 `nftables` 就装好 → 放主程序到 `/usr/local/bin/nf` → 开启 `ip_forward` → 注册开机加载（systemd）→ 加载空表 → 直接进入菜单。
+
+安装完成后日常直接用：
+
+```bash
+nf
+```
+
+卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/nf/main/install.sh | sudo bash -s uninstall
+```
+
+## 功能
+
+- TCP / UDP / 双协议 逐端口 DNAT，内核转发
+- 入口 IP（不填=本机任意 IP）、入口网卡可选
+- 多目标 + 负载均衡：轮询（`numgen inc mod N`）/ 源 IP 哈希（`jhash ip saddr mod N`），支持权重
+- 出口 IP（不填自动解析出口源地址写 `snat to`；解析不到时用 masquerade）、出口网卡可选
+- 故障转移：连续 2 次 TCP 探测失败摘除目标，连续 2 次成功且冷却 120 秒恢复；由 systemd timer 每 5 秒探测，状态变化时原子重载，不断已有连接（有规则启用故障转移时自动安装健康检查模块）
+- 规则备注、启用/禁用、一键导出/导入配置
+- 自动加速：flowtable 快路径（只对本工具标记的流生效；内核没有该表达式时自动回退）、本机 IP 集合匹配入口（`ip daddr @local4`）
+
+## 不做
+
+- ws / wss / tls 加密解密与伪装中转
+- MPTCP、Proxy Protocol、跨族转发（v6↔v4）
+- 源 IP 保留（DNAT 后回程必须 SNAT/masquerade，落地机看到的是中转机 IP）
+- 端口流量统计 / 限速 / 通知
+
+## 机制
+
+- 独立表 `ip nf`，三条 base chain：
+  - `prerouting`（nat, priority dstnat）：按规则打 `ct mark 0x6e66<id>` 并 DNAT
+  - `postrouting`（nat, priority srcnat）：按 ct mark 做 `snat to <出口IP>` 或 `masquerade`
+  - `forward`（filter）：按 ct mark `accept`，有 flowtable 时同时 `flow add @ft`
+- 重载是原子事务：`table ip nf; delete table ip nf; table ip nf { ... }` 通过 `nft -f` 一次提交
+- 改了规则/换了 IP 后 `nf render`（或菜单 6 重载）即可；开机时 `nf.service` 会自动 render 一次
+- nftables NAT 只对每个连接的第一个包评估；已有 conntrack 条目不受新规则影响，要立刻生效用 `conntrack -D` 或等老化
+- 需要 `net.ipv4.ip_forward=1`（安装脚本写入 `/etc/sysctl.d/99-nf.conf`）
+
+## 文件
+
+```
+/usr/local/bin/nf                主程序（TUI）
+/usr/local/bin/nf-health.sh      故障转移探活脚本（有规则启用故障转移时自动安装）
+/etc/nf/rules/rule-N.conf        规则配置
+/etc/nf/nf.nft                   生成的 nft 规则集
+/etc/nf/settings.conf            内部加速开关
+/etc/nf/health.conf              健康状态
+/etc/systemd/system/nf.service   开机加载
+/etc/systemd/system/nf-health.{service,timer}
+```
+
+## 命令行
+
+```bash
+nf                      进入 TUI
+nf render [--quiet]     从 /etc/nf/rules 重新生成并加载
+nf list                 列出规则
+nf status               当前 nft 表
+nf version              版本
+```
