@@ -32,6 +32,17 @@ rd()       { read -r -p "$1" "$2" || { echo; exit 0; }; }
 
 need_root() { [ "$(id -u)" -eq 0 ] || { msg_err "需要 root 权限"; exit 1; }; }
 
+# 检测 init 系统：systemd / openrc / none
+detect_init() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    INIT_SYSTEM="systemd"
+  elif command -v rc-update >/dev/null 2>&1 || [ -x /sbin/openrc-run ]; then
+    INIT_SYSTEM="openrc"
+  else
+    INIT_SYSTEM="none"
+  fi
+}
+
 require_nft() {
   command -v nft >/dev/null 2>&1 || { msg_err "未找到 nft。Debian/Ubuntu: apt install -y nftables"; exit 1; }
 }
@@ -50,10 +61,15 @@ valid_target() {
 }
 resolve_ipv4() {
   # 输出 IPv4 地址；已是 IP 则原样返回
-  local h="$1"
+  local h="$1" ip=""
   if valid_ipv4 "$h"; then echo "$h"; return 0; fi
-  local ip
-  ip=$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1}' | head -1)
+  if command -v getent >/dev/null 2>&1; then
+    ip=$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1}' | head -1)
+    [ -n "$ip" ] || ip=$(getent hosts "$h" 2>/dev/null | awk '{print $1}' | head -1)
+  fi
+  if [ -z "$ip" ] && command -v nslookup >/dev/null 2>&1; then
+    ip=$(nslookup "$h" 2>/dev/null | awk '/^Address 1:/{print $3; exit} /^Address: /{print $2; exit}')
+  fi
   [ -n "$ip" ] || return 1
   echo "$ip"
 }
@@ -775,8 +791,11 @@ if [ "$changed" -eq 1 ]; then
 fi
 HEALTHEOF
   chmod +x "$HEALTH_SCRIPT"
+  detect_init
 
-  cat > /etc/systemd/system/nf-health.service <<EOF
+  case "$INIT_SYSTEM" in
+    systemd)
+      cat > /etc/systemd/system/nf-health.service <<EOF
 [Unit]
 Description=nf health check
 After=network.target
@@ -785,7 +804,7 @@ After=network.target
 Type=oneshot
 ExecStart=$HEALTH_SCRIPT
 EOF
-  cat > /etc/systemd/system/nf-health.timer <<EOF
+      cat > /etc/systemd/system/nf-health.timer <<EOF
 [Unit]
 Description=nf health check timer
 
@@ -798,8 +817,34 @@ Unit=nf-health.service
 [Install]
 WantedBy=timers.target
 EOF
-  systemctl daemon-reload 2>/dev/null || true
-  systemctl enable --now nf-health.timer >/dev/null 2>&1 && msg_ok "故障转移健康检查已启用（每 5 秒）"
+      systemctl daemon-reload 2>/dev/null || true
+      systemctl enable --now nf-health.timer >/dev/null 2>&1 && msg_ok "故障转移健康检查已启用（每 5 秒）"
+      ;;
+    openrc)
+      cat > /usr/local/bin/nf-health-loop.sh <<'EOF'
+#!/bin/sh
+while :; do
+  sleep 5
+  /usr/local/bin/nf-health.sh >/dev/null 2>&1
+done
+EOF
+      chmod +x /usr/local/bin/nf-health-loop.sh
+      cat > /etc/init.d/nf-health <<'EOF'
+#!/sbin/openrc-run
+description="nf health check (every 5s)"
+command="/usr/local/bin/nf-health-loop.sh"
+command_background="yes"
+pidfile="/run/nf-health.pid"
+depend() { need net; after firewall; }
+EOF
+      chmod +x /etc/init.d/nf-health
+      rc-update add nf-health default >/dev/null 2>&1
+      rc-service nf-health start >/dev/null 2>&1 && msg_ok "故障转移健康检查已启用（每 5 秒）"
+      ;;
+    *)
+      msg_warn "未识别 init 系统，请自行安排每 5 秒执行 $HEALTH_SCRIPT"
+      ;;
+  esac
 }
 
 

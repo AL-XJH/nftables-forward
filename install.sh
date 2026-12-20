@@ -22,31 +22,48 @@ need_root() { [ "$(id -u)" -eq 0 ] || { err "需要 root 权限，请用 sudo �
 
 has_tty() { (true < /dev/tty) 2>/dev/null; }
 
-install_nftables() {
-  if command -v nft >/dev/null 2>&1; then
-    ok "nft 已安装: $(nft --version 2>/dev/null | head -1)"
-    return 0
-  fi
-  info "未检测到 nft，正在安装 nftables ..."
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables >/dev/null 2>&1
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q nftables >/dev/null 2>&1
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y -q nftables >/dev/null 2>&1
-  elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache nftables >/dev/null 2>&1
+detect_init() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    INIT_SYSTEM="systemd"
+  elif command -v rc-update >/dev/null 2>&1 || [ -x /sbin/openrc-run ]; then
+    INIT_SYSTEM="openrc"
   else
-    err "不认识的包管理器，请手动安装 nftables 后重试"
-    return 1
+    INIT_SYSTEM="none"
+  fi
+}
+
+install_nftables() {
+  # Alpine 上没有 bash / iproute2，一起装上
+  if command -v apk >/dev/null 2>&1; then
+    local need=""
+    command -v nft >/dev/null 2>&1 || need="$need nftables"
+    command -v bash >/dev/null 2>&1 || need="$need bash"
+    command -v ip >/dev/null 2>&1 || need="$need iproute2"
+    if [ -n "$need" ]; then
+      info "apk 安装:$need ..."
+      apk add --no-cache $need >/dev/null 2>&1 || true
+    fi
+  elif ! command -v nft >/dev/null 2>&1; then
+    info "未检测到 nft，正在安装 nftables ..."
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables >/dev/null 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q nftables >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q nftables >/dev/null 2>&1
+    else
+      err "不认识的包管理器，请手动安装 nftables 后重试"
+      return 1
+    fi
   fi
   if command -v nft >/dev/null 2>&1; then
-    ok "nftables 安装完成: $(nft --version 2>/dev/null | head -1)"
+    ok "nft: $(nft --version 2>/dev/null | head -1)"
   else
     err "nftables 安装失败，请手动安装后重试"
     return 1
   fi
+  command -v bash >/dev/null 2>&1 || warn "未找到 bash，nf 需要 bash 运行"
 }
 
 download_nf() {
@@ -74,12 +91,42 @@ download_nf() {
 
 setup_sysctl() {
   local f=/etc/sysctl.d/99-nf.conf
+  mkdir -p /etc/sysctl.d
   echo "net.ipv4.ip_forward = 1" > "$f"
   sysctl -p "$f" >/dev/null 2>&1 || sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+  # Alpine 的 busybox sysctl 读 /etc/sysctl.conf，补一行保证重启后仍生效
+  if [ -f /etc/sysctl.conf ] && ! grep -q '^net.ipv4.ip_forward' /etc/sysctl.conf; then
+    echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
+  fi
   ok "已开启 ip_forward（$f）"
 }
 
 setup_service() {
+  detect_init
+  if [ "$INIT_SYSTEM" = "openrc" ]; then
+    cat > /etc/init.d/nf <<EOF
+#!/sbin/openrc-run
+description="nf nftables port forwarding"
+depend() { need net; after firewall; }
+start() {
+  ebegin "Loading nf rules"
+  /usr/local/bin/nf render --quiet
+  eend \$?
+}
+stop() {
+  ebegin "Stopping nf rules"
+  /usr/sbin/nft delete table ip $TABLE 2>/dev/null
+  eend 0
+}
+EOF
+    chmod +x /etc/init.d/nf
+    rc-update add nf default >/dev/null 2>&1 && ok "开机自启: nf (OpenRC)"
+    return 0
+  fi
+  if [ "$INIT_SYSTEM" != "systemd" ]; then
+    warn "未识别 init 系统，未设置开机自启"
+    return 0
+  fi
   cat > /etc/systemd/system/nf.service <<EOF
 [Unit]
 Description=nf nftables port forwarding
@@ -130,6 +177,12 @@ do_uninstall() {
   systemctl disable --now nf.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/nf.service /etc/systemd/system/nf-health.service /etc/systemd/system/nf-health.timer
   systemctl daemon-reload >/dev/null 2>&1 || true
+  # OpenRC / Alpine
+  command -v rc-service >/dev/null 2>&1 && rc-service nf-health stop >/dev/null 2>&1 || true
+  command -v rc-service >/dev/null 2>&1 && rc-service nf stop >/dev/null 2>&1 || true
+  command -v rc-update >/dev/null 2>&1 && rc-update del nf-health default >/dev/null 2>&1 || true
+  command -v rc-update >/dev/null 2>&1 && rc-update del nf default >/dev/null 2>&1 || true
+  rm -f /etc/init.d/nf /etc/init.d/nf-health /usr/local/bin/nf-health-loop.sh
   nft delete table ip "$TABLE" >/dev/null 2>&1 || true
   rm -rf "$CONF_DIR" "$BIN" "$HEALTH_SCRIPT" /etc/sysctl.d/99-nf.conf
   ok "已卸载（ip_forward 内核当前值 $(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo ?)，未回滚）"

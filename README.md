@@ -8,7 +8,7 @@ nftables 内核级端口转发的一键管理脚本（TUI）。纯 bash 单文�
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/install.sh | sudo bash
 ```
 
-安装脚本会：缺 `nftables` 就装好 → 放主程序到 `/usr/local/bin/nf` → 开启 `ip_forward` → 注册开机加载（systemd）→ 加载空表 → 直接进入菜单。
+安装脚本会：缺 `nftables` 就装好（Debian/Ubuntu/CentOS/RHEL/Alpine 都支持，Alpine 上顺带装 bash 和 iproute2）→ 放主程序到 `/usr/local/bin/nf` → 开启 `ip_forward` → 注册开机加载（systemd 或 OpenRC）→ 加载空表 → 直接进入菜单。
 
 安装完成后日常直接用：
 
@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/instal
 - 入口 IP（不填=本机任意 IP）、入口网卡可选
 - 多目标 + 负载均衡：轮询（`numgen inc mod N`）/ 源 IP 哈希（`jhash ip saddr mod N`），支持权重
 - 出口 IP（不填自动解析出口源地址写 `snat to`；解析不到时用 masquerade）、出口网卡可选
-- 故障转移：连续 2 次 TCP 探测失败摘除目标，连续 2 次成功且冷却 120 秒恢复；由 systemd timer 每 5 秒探测，状态变化时原子重载，不断已有连接（有规则启用故障转移时自动安装健康检查模块）
+- 故障转移：连续 2 次 TCP 探测失败摘除目标，连续 2 次成功且冷却 120 秒恢复；systemd 下用 timer，Alpine/OpenRC 下用后台循环服务，每 5 秒探测，状态变化时原子重载，不断已有连接（有规则启用故障转移时自动安装健康检查模块）
 - 规则备注、启用/禁用、一键导出/导入配置
 - 自动加速：flowtable 快路径（只对本工具标记的流生效；内核没有该表达式时自动回退）、本机 IP 集合匹配入口（`ip daddr @local4`）
 
