@@ -407,7 +407,7 @@ apply_nft() {
     load_rule "$(rule_file "$_fid")" || continue
     if [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ]; then _need_fo=1; break; fi
   done
-  if [ "$_need_fo" = "1" ] && [ ! -f "$HEALTH_SCRIPT" ]; then
+  if [ "$_need_fo" = "1" ]; then
     ensure_health_module
   fi
   return 0
@@ -535,8 +535,9 @@ add_rule_wizard() {
   ask_protocol both
   echo ""
   echo -e "${YELLOW}正在测试与出口服务器的连通性...${NC}"
-  local _h="${REMOTE%%,*}"; _t="${_h##*:}"; _h="${_h%:*}"
-  local _ip; _ip=$(resolve_ipv4 "$_h" 2>/dev/null || echo "$_h")
+  local _h _t _ip
+  _h="${REMOTE%%,*}"; _t="${_h##*:}"; _h="${_h%:*}"
+  _ip=$(resolve_ipv4 "$_h" 2>/dev/null || echo "$_h")
   if ( timeout 3 bash -c "exec 3<>/dev/tcp/$_ip/$_t" ) >/dev/null 2>&1; then
     echo -e "${GREEN}✓ 连接测试成功！${NC}"
   else
@@ -640,7 +641,10 @@ delete_rule() {
   rm -f "$(rule_file "$id")"
   apply_nft
   # 清理健康状态中该规则条目
-  [ -f "$HEALTH_FILE" ] && { grep -v "^${id}|" "$HEALTH_FILE" > "$HEALTH_FILE.tmp" && mv -f "$HEALTH_FILE.tmp" "$HEALTH_FILE" || true; }
+  if [ -f "$HEALTH_FILE" ]; then
+    grep -v "^${id}|" "$HEALTH_FILE" > "$HEALTH_FILE.tmp" || true
+    mv -f "$HEALTH_FILE.tmp" "$HEALTH_FILE"
+  fi
   pause
 }
 
@@ -774,7 +778,7 @@ import_rules() {
 
 # ─────────────────────────── 故障转移模块 ───────────────────────────
 ensure_health_module() {
-  cat > "$HEALTH_SCRIPT" <<'HEALTHEOF'
+  cat > "$HEALTH_SCRIPT.tmp.$$" <<'HEALTHEOF'
 #!/usr/bin/env bash
 # nf 健康检查（由 nf-health.timer 触发，默认每 5 秒）
 set -uo pipefail
@@ -791,8 +795,15 @@ probe() {
   timeout 3 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
 }
 
+probe_udp() {
+  # 纯 UDP 规则没有 TCP 握手，只能 nc -zu 粗测；没有 nc 时视为正常，不误摘除
+  local host="$1" port="$2"
+  command -v nc >/dev/null 2>&1 || return 0
+  timeout 3 nc -zu "$host" "$port" >/dev/null 2>&1
+}
+
 load_rule() {
-  RULE_ID=""; ENABLED="true"; FAILOVER="false"; REMOTE=""
+  RULE_ID=""; ENABLED="true"; FAILOVER="false"; REMOTE=""; PROTOCOL="both"
   [ -f "$1" ] && source "$1"
 }
 
@@ -821,7 +832,12 @@ for f in "$RULES_DIR"/rule-*.conf; do
     key="${RULE_ID}|${t}"
     IFS='|' read -r status fail succ firstfail <<< "${ST[$key]:-healthy|0|0|0}"
     status="${status:-healthy}"; fail="${fail:-0}"; succ="${succ:-0}"; firstfail="${firstfail:-0}"
-    if probe "$host" "$port"; then
+    if [ "${PROTOCOL:-both}" = "udp" ]; then
+      probe_udp "$host" "$port"
+    else
+      probe "$host" "$port"
+    fi
+    if [ $? -eq 0 ]; then
       succ=$((succ + 1)); fail=0
       if [ "$status" = "failed" ] && [ "$succ" -ge "$SUCC_THRESHOLD" ]; then
         if [ $((now - firstfail)) -ge "$COOLDOWN" ]; then
@@ -853,7 +869,8 @@ if [ "$changed" -eq 1 ]; then
   "$NFTBIN" render --quiet || true
 fi
 HEALTHEOF
-  chmod +x "$HEALTH_SCRIPT"
+  chmod +x "$HEALTH_SCRIPT.tmp.$$"
+  mv -f "$HEALTH_SCRIPT.tmp.$$" "$HEALTH_SCRIPT"
   detect_init
 
   case "$INIT_SYSTEM" in
@@ -1062,6 +1079,16 @@ cmd_render() {
   apply_nft $quiet
 }
 
+cmd_boot() {
+  # 开机用：域名可能还没解析出来、网卡 IPv4 可能还没到位，失败重试几次
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    apply_nft --quiet && return 0
+    sleep 3
+  done
+  apply_nft
+}
+
 cmd_list() {
   local ids id
   ids=$(list_rule_ids)
@@ -1077,10 +1104,11 @@ main() {
   case "$cmd" in
     menu) main_menu ;;
     render) shift || true; cmd_render "$@" ;;
+    boot) shift || true; cmd_boot "$@" ;;
     list) cmd_list ;;
     status) show_status ;;
     version) echo "nf $SCRIPT_VERSION" ;;
-    *) echo "用法: nf [menu|render [--quiet]|list|status|version]" ;;
+    *) echo "用法: nf [menu|render [--quiet]|boot|list|status|version]" ;;
   esac
 }
 
