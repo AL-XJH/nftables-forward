@@ -5,7 +5,7 @@ nftables 内核级端口转发的一键管理脚本（TUI）。纯 bash 单文�
 ## 一键安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AL-XJH/nf/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/install.sh | sudo bash
 ```
 
 安装脚本会：缺 `nftables` 就装好 → 放主程序到 `/usr/local/bin/nf` → 开启 `ip_forward` → 注册开机加载（systemd）→ 加载空表 → 直接进入菜单。
@@ -19,7 +19,7 @@ nf
 卸载：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AL-XJH/nf/main/install.sh | sudo bash -s uninstall
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/install.sh | sudo bash -s uninstall
 ```
 
 ## 功能

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # nf 一键安装 / 卸载脚本
-# 安装:   curl -fsSL https://raw.githubusercontent.com/AL-XJH/nf/main/install.sh | sudo bash
-# 卸载:   curl -fsSL https://raw.githubusercontent.com/AL-XJH/nf/main/install.sh | sudo bash -s uninstall
+# 安装:   curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/install.sh | sudo bash
+# 卸载:   curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/install.sh | sudo bash -s uninstall
 set -uo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/AL-XJH/nf/main"
+REPO_RAW="https://raw.githubusercontent.com/AL-XJH/nftables-forward/main"
 BIN="/usr/local/bin/nf"
 CONF_DIR="/etc/nf"
 RULES_DIR="/etc/nf/rules"

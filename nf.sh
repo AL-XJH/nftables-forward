@@ -411,12 +411,12 @@ ask_protocol() {
 }
 
 ask_targets() {
-  # 设置 REMOTE（逗号分隔 host:port）
+  # 设置 REMOTE（逗号分隔 host:port）；回车返回
   while true; do
-    rd "目标 host:port（多个用逗号分隔，如 1.2.3.4:8080,5.6.7.8:8080）[${REMOTE:-}]: " t
+    rd "目标 host:port（多个用逗号分隔=负载均衡，如 1.2.3.4:8080,5.6.7.8:8080；回车返回）[${REMOTE:-}]: " t
     [ -n "$t" ] || t="$REMOTE"
     t="$(echo "$t" | tr -d ' ')"
-    [ -n "$t" ] || { msg_warn "不能为空"; continue; }
+    [ -n "$t" ] || return 1
     local ok=1 x
     IFS=',' read -ra arr <<< "$t"
     for x in "${arr[@]}"; do valid_target "$x" || { msg_err "格式错误: $x（应为 host:port）"; ok=0; }; done
@@ -429,8 +429,8 @@ ask_balance() {
   IFS=',' read -ra tmpa <<< "$REMOTE"
   cnt="${#tmpa[@]}"
   if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; return 0; fi
-  echo "  多目标需要负载均衡："
-  echo "  1) 轮询 roundrobin    2) 源 IP 哈希 iphash"
+  echo "  检测到 $cnt 个目标，负载均衡方式："
+  echo -e "  ${GREEN}1.${NC} 轮询（每条新连接依次轮）    ${GREEN}2.${NC} 源 IP 哈希（同一客户端固定一台）"
   local d i
   case "${BALANCE:-roundrobin}" in iphash) d=2;; *) d=1;; esac
   rd "均衡模式 [$d]: " i
@@ -462,12 +462,14 @@ add_rule_wizard() {
   msg_line
   echo -e "${B}添加转发规则（表 ip $TABLE）${NC}"
   msg_line
-  rd "规则名称: " RULE_NAME
+  rd "规则名称（回车返回）: " RULE_NAME
+  [ -n "$RULE_NAME" ] || { echo "已返回"; return 0; }
   ask_protocol both
   while true; do
-    rd "入口端口 1-65535: " LISTEN_PORT
+    rd "入口端口 1-65535（回车返回）: " LISTEN_PORT
+    [ -n "$LISTEN_PORT" ] || { echo "已返回"; return 0; }
     valid_port "$LISTEN_PORT" && break
-    msg_warn "端口不合法"
+    msg_warn "端口不合法（1-65535）"
   done
   rd "入口 IP（留空=本机任意 IPv4）: " LISTEN_IP
   if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then
@@ -477,7 +479,7 @@ add_rule_wizard() {
   if [ -n "$IN_IFACE" ] && ! valid_iface "$IN_IFACE"; then
     msg_warn "本机无此网卡: $IN_IFACE（仍按原样写入）"
   fi
-  ask_targets
+  ask_targets || { echo "已返回"; return 0; }
   ask_balance
   rd "出口 IP（留空=masquerade 用默认地址）: " OUT_IP
   if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then
@@ -629,7 +631,7 @@ edit_rule_menu() {
       3) rd "入口端口 [$LISTEN_PORT]: " v; valid_port "$v" && LISTEN_PORT="$v" || msg_warn "非法端口" ;;
       4) rd "入口 IP [$LISTEN_IP]: " v; if [ -z "$v" ]; then LISTEN_IP=""; elif valid_ipv4 "$v"; then LISTEN_IP="$v"; else msg_warn "非法 IPv4"; fi ;;
       5) rd "入口网卡 [$IN_IFACE]: " v; IN_IFACE="$v" ;;
-      6) ask_targets ;;
+      6) ask_targets || true ;;
       7) ask_balance ;;
       8) rd "权重 [$WEIGHTS]: " v; WEIGHTS="$v" ;;
       9) rd "出口 IP [$OUT_IP]: " v; if [ -z "$v" ]; then OUT_IP=""; elif valid_ipv4 "$v"; then OUT_IP="$v"; else msg_warn "非法 IPv4"; fi ;;
@@ -862,11 +864,10 @@ main_menu() {
     echo -e "${GREEN}4.${NC} 启用/禁用规则"
     echo -e "${BLUE}5.${NC} 查看运行状态"
     echo -e "${GREEN}6.${NC} 重载规则（立即生效）"
-    echo -e "${GREEN}7.${NC} 一键导出配置"
-    echo -e "${GREEN}8.${NC} 一键导入配置"
+    echo -e "${GREEN}7.${NC} 一键导出/导入配置"
     echo -e "${YELLOW}0.${NC} 退出"
     echo ""
-    rd "请输入选择 [0-8]: " o
+    rd "请输入选择 [0-7]: " o
     echo ""
     case "$o" in
       "") continue ;;
@@ -876,8 +877,7 @@ main_menu() {
       4) id=$(pick_rule) && toggle_rule "$id" ;;
       5) show_status ;;
       6) apply_nft; pause ;;
-      7) export_rules ;;
-      8) import_rules ;;
+      7) echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
       0) echo -e "${BLUE}感谢使用 nf！${NC}"; exit 0 ;;
     esac
   done
