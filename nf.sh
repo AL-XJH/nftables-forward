@@ -417,55 +417,97 @@ table_exists() { nft list table ip "$TABLE" >/dev/null 2>&1; }
 
 # ─────────────────────────── 规则向导 ───────────────────────────
 ask_protocol() {
-  local cur="${1:-both}"
-  echo "  1) TCP    2) UDP    3) TCP+UDP"
-  local d i
-  case "$cur" in tcp) d=1;; udp) d=2;; *) d=3;; esac
-  rd "协议 [$d]: " i
-  i="${i:-$d}"
-  case "$i" in 1) PROTOCOL=tcp;; 2) PROTOCOL=udp;; 3) PROTOCOL=both;; *) PROTOCOL="$cur";; esac
-}
-
-ask_targets() {
-  # 设置 REMOTE（逗号分隔 host:port）；回车返回
+  local cur="${1:-both}" d
+  case "$cur" in tcp) d=2;; udp) d=3;; *) d=1;; esac
+  echo ""
+  echo -e "${YELLOW}=== 转发协议 ===${NC}"
+  echo -e "${GREEN}[1]${NC} TCP+UDP 双栈"
+  echo -e "${GREEN}[2]${NC} 仅 TCP"
+  echo -e "${GREEN}[3]${NC} 仅 UDP"
+  local i
   while true; do
-    rd "目标 host:port（多个用逗号分隔=负载均衡，如 1.2.3.4:8080,5.6.7.8:8080；回车返回）[${REMOTE:-}]: " t
-    [ -n "$t" ] || t="$REMOTE"
-    t="$(echo "$t" | tr -d ' ')"
-    [ -n "$t" ] || return 1
-    local ok=1 x
-    IFS=',' read -ra arr <<< "$t"
-    for x in "${arr[@]}"; do valid_target "$x" || { msg_err "格式错误: $x（应为 host:port）"; ok=0; }; done
-    [ "$ok" -eq 1 ] && { REMOTE="$t"; return 0; }
+    rd "请输入选择(回车默认${d}) [1-3]: " i
+    i="${i:-$d}"
+    case "$i" in
+      1) PROTOCOL="both"; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; return 0 ;;
+      2) PROTOCOL="tcp";  echo -e "${GREEN}已选择: 仅 TCP${NC}"; return 0 ;;
+      3) PROTOCOL="udp";  echo -e "${GREEN}已选择: 仅 UDP${NC}"; return 0 ;;
+      *) echo -e "${RED}无效选择，请输入 1-3${NC}" ;;
+    esac
   done
 }
 
-ask_balance() {
-  local cnt
-  IFS=',' read -ra tmpa <<< "$REMOTE"
-  cnt="${#tmpa[@]}"
-  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; return 0; fi
-  echo "  检测到 $cnt 个目标，负载均衡方式："
-  echo -e "  ${GREEN}1.${NC} 轮询（每条新连接依次轮）    ${GREEN}2.${NC} 源 IP 哈希（同一客户端固定一台）"
-  local d i
-  case "${BALANCE:-roundrobin}" in iphash) d=2;; *) d=1;; esac
-  rd "均衡模式 [$d]: " i
-  i="${i:-$d}"
-  case "$i" in 2) BALANCE=iphash;; *) BALANCE=roundrobin;; esac
+ask_targets() {
+  # 目标 IP（可多个，逗号分隔）与端口分开输入；回车沿用作默认/返回
+  echo ""
+  echo -e "${YELLOW}=== 出口服务器信息配置 ===${NC}"
+  local def_ip="${REMOTE_IP:-}" def_port="${REMOTE_PORT:-}"
+  [ -z "$def_ip" ] && def_ip=$(echo "$REMOTE" | cut -d, -f1 | cut -d: -f1)
+  [ -z "$def_port" ] && def_port=$(echo "$REMOTE" | cut -d, -f1 | cut -d: -f2)
+  local t
   while true; do
-    rd "权重（逗号分隔，个数=$cnt，如 1,1 或 1,2）[${WEIGHTS:-1,1}]: " w
-    [ -n "$w" ] || w="${WEIGHTS:-}"
+    rd "出口服务器的IP地址或域名(多IP用逗号分隔做负载均衡)${def_ip:+，回车默认 $def_ip}: " t
+    [ -n "$t" ] || t="$def_ip"
+    t="$(echo "$t" | tr -d ' ')"
+    if [ -z "$t" ]; then echo "已返回"; return 1; fi
+    local ok=1 x
+    IFS=',' read -ra arr_ip <<< "$t"
+    for x in "${arr_ip[@]}"; do
+      if ! valid_ipv4 "$x" && ! [[ "$x" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+        echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
+      fi
+    done
+    [ "$ok" -eq 1 ] && { REMOTE_IP="$t"; break; }
+  done
+  while true; do
+    rd "出口服务器的监听端口${def_port:+，回车默认 $def_port}: " t
+    [ -n "$t" ] || t="$def_port"
+    if valid_port "$t"; then REMOTE_PORT="$t"; break; fi
+    echo -e "${RED}无效端口号，请输入 1-65535${NC}"
+  done
+  # 组装 REMOTE 列表
+  REMOTE=""
+  IFS=',' read -ra arr_ip <<< "$REMOTE_IP"
+  for x in "${arr_ip[@]}"; do
+    [ -n "$REMOTE" ] && REMOTE+=","
+    REMOTE+="$x:$REMOTE_PORT"
+  done
+  local cnt="${#arr_ip[@]}"
+  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; else ask_balance "$cnt"; fi
+  return 0
+}
+
+ask_balance() {
+  local cnt="$1" i w k
+  echo ""
+  echo -e "${YELLOW}=== 负载均衡 ===${NC}"
+  echo "检测到 $cnt 个目标 IP，负载均衡方式:"
+  echo -e "${GREEN}[1]${NC} 轮询(每条新连接依次分配)"
+  echo -e "${GREEN}[2]${NC} 源IP哈希(同一客户端固定一台)"
+  local d=1
+  [ "${BALANCE:-}" = "iphash" ] && d=2
+  while true; do
+    rd "请输入选择(回车默认${d}) [1-2]: " i
+    i="${i:-$d}"
+    case "$i" in
+      1) BALANCE="roundrobin"; break ;;
+      2) BALANCE="iphash"; break ;;
+      *) echo -e "${RED}无效选择，请输入 1-2${NC}" ;;
+    esac
+  done
+  while true; do
+    rd "权重(逗号分隔，个数=$cnt，回车默认全 1): " w
     if [ -z "$w" ]; then
       w=""
       for ((k = 0; k < cnt; k++)); do [ $k -eq 0 ] && w="1" || w+=",1"; done
     fi
     w="$(echo "$w" | tr -d ' ')"
     IFS=',' read -ra wa <<< "$w"
-    if [ "${#wa[@]}" -ne "$cnt" ]; then msg_err "权重个数(${#wa[@]})与目标个数($cnt)不一致"; continue; fi
+    if [ "${#wa[@]}" -ne "$cnt" ]; then echo -e "${RED}权重个数(${#wa[@]})与目标个数($cnt)不一致${NC}"; continue; fi
     local bad=0 x
     for x in "${wa[@]}"; do [[ "$x" =~ ^[0-9]+$ ]] && [ "$x" -ge 1 ] && [ "$x" -le 16 ] || bad=1; done
-    [ "$bad" -eq 0 ] && { WEIGHTS="$w"; return 0; }
-    msg_err "权重需为 1-16 的整数"
+    if [ "$bad" -eq 0 ]; then WEIGHTS="$w"; return 0; fi
+    echo -e "${RED}权重需为 1-16 的整数${NC}"
   done
 }
 
@@ -475,65 +517,43 @@ add_rule_wizard() {
   if [ "$RULE_ID" -gt "$MAX_RULES" ]; then msg_err "规则数超过上限 $MAX_RULES"; return 1; fi
   CREATED_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
 
-  msg_line
-  echo -e "${B}添加转发规则（表 ip $TABLE）${NC}"
-  msg_line
-  rd "规则名称（回车返回）: " RULE_NAME
-  [ -n "$RULE_NAME" ] || { echo "已返回"; return 0; }
-  ask_protocol both
-  while true; do
-    rd "入口端口 1-65535（回车返回）: " LISTEN_PORT
-    [ -n "$LISTEN_PORT" ] || { echo "已返回"; return 0; }
-    valid_port "$LISTEN_PORT" && break
-    msg_warn "端口不合法（1-65535）"
-  done
-  rd "入口 IP（留空=本机任意 IPv4）: " LISTEN_IP
-  if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then
-    msg_warn "IPv4 不合法，已重置为空"; LISTEN_IP=""
-  fi
-  rd "入口网卡（留空=全部，如 eth0）: " IN_IFACE
-  if [ -n "$IN_IFACE" ] && ! valid_iface "$IN_IFACE"; then
-    msg_warn "本机无此网卡: $IN_IFACE（仍按原样写入）"
-  fi
-  ask_targets || { echo "已返回"; return 0; }
-  ask_balance
-  rd "出口 IP（留空=masquerade 用默认地址）: " OUT_IP
-  if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then
-    msg_warn "IPv4 不合法，已重置为空"; OUT_IP=""
-  fi
-  rd "出口网卡（留空=按路由，如 eth1）: " OUT_IFACE
-  [ -n "$OUT_IFACE" ] && ! valid_iface "$OUT_IFACE" && msg_warn "本机无此网卡: $OUT_IFACE（仍按原样写入）"
-  rd "故障转移？[y/N]: " f
-  [[ "$f" =~ ^[Yy]$ ]] && FAILOVER="true" || FAILOVER="false"
-  rd "备注: " NOTE
-
+  echo -e "${YELLOW}=== 添加新转发配置 ===${NC}"
   echo ""
-  msg_line
-  echo "  ID: $RULE_ID   名称: $RULE_NAME"
-  echo "  协议: $PROTOCOL   入口: ${LISTEN_IP:-任意}:$LISTEN_PORT  入口网卡: ${IN_IFACE:-全部}"
-  echo "  目标: $REMOTE   均衡: $BALANCE   权重: ${WEIGHTS:-无}"
-  echo "  出口: ${OUT_IP:-masquerade}  出口网卡: ${OUT_IFACE:-按路由}  故障转移: $FAILOVER"
-  echo "  备注: $NOTE"
-  msg_line
-  rd "保存并应用？[y/N]: " a
-  [[ "$a" =~ ^[Yy]$ ]] || { echo "已放弃"; return 0; }
+  echo -e "${BLUE}多端口使用,逗号分隔(回车随机端口)${NC}"
+  local p
+  while true; do
+    rd "请输入本地监听端口 (客户端连接的端口): " p
+    if [ -z "$p" ]; then p=$((RANDOM % 64512 + 1024)); fi
+    if valid_port "$p"; then LISTEN_PORT="$p"; echo -e "${GREEN}监听端口设置为: $LISTEN_PORT${NC}"; break; fi
+    echo -e "${RED}无效端口号，请输入 1-65535 之间的数字${NC}"
+  done
+  echo ""
+  rd "入口网卡(客户端连接网卡,回车默认全部): " IN_IFACE
+  [ -n "$IN_IFACE" ] && ! valid_iface "$IN_IFACE" && { echo -e "${RED}无效网卡名，已按全部处理${NC}"; IN_IFACE=""; }
 
-  # 端口冲突检查（同协议同端口同入口IP）—— 在子shell里做，避免 load_rule 覆盖当前规则变量
-  local conflict
-  conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
-  if [ -n "$conflict" ]; then
-    msg_warn "端口冲突: $conflict"
-    rd "仍然保存？[y/N]: " c
-    [[ "$c" =~ ^[Yy]$ ]] || return 0
+  ask_targets || return 0
+  ask_protocol both
+  echo ""
+  echo -e "${YELLOW}正在测试与出口服务器的连通性...${NC}"
+  local _h="${REMOTE%%,*}"; _t="${_h##*:}"; _h="${_h%:*}"
+  local _ip; _ip=$(resolve_ipv4 "$_h" 2>/dev/null || echo "$_h")
+  if ( timeout 3 bash -c "exec 3<>/dev/tcp/$_ip/$_t" ) >/dev/null 2>&1; then
+    echo -e "${GREEN}✓ 连接测试成功！${NC}"
+  else
+    echo -e "${YELLOW}! 连接测试失败(出口机未启动或端口不对也能继续添加)${NC}"
   fi
+  echo ""
+  local n
+  rd "规则名称(备注，回车跳过): " n
+  RULE_NAME="$n"
 
   save_current_rule
   if apply_nft; then
-    msg_ok "规则已保存并生效"
+    echo -e "${GREEN}✓ 配置已保存并生效${NC}"
   else
-    msg_warn "规则已保存，但 nft 加载失败（见上方报错）"
+    echo -e "${RED}✗ 配置已保存，但 nft 加载失败（见上方报错）${NC}"
   fi
-  pause
+  sleep 1
 }
 
 # 端口冲突检查；echo 冲突描述（无冲突则空）
@@ -569,25 +589,22 @@ show_rule_detail() {
 }
 
 rule_line() {
-  # 一行摘要：名称: 入口 → 目标 [均衡/权重] [故障转移] [备注]
   local id="$1"
   load_rule "$(rule_file "$id")" || return 0
   local entry="${LISTEN_IP:-任意}:${LISTEN_PORT}"
-  [ -n "$IN_IFACE" ] && entry="${IN_IFACE} $entry"
-  local targets="$REMOTE"
   local extra=""
   if [ "$BALANCE" != "off" ] && [ -n "$BALANCE" ]; then
     if [ "$BALANCE" = "iphash" ]; then extra+=" | 源IP哈希"; else extra+=" | 轮询"; fi
     [ -n "$WEIGHTS" ] && extra+=" 权重 $WEIGHTS"
+    [ "$FAILOVER" = "true" ] && extra+=" | 故障转移"
+  elif [ "$FAILOVER" = "true" ]; then
+    extra+=" | 故障转移"
   fi
-  [ "$FAILOVER" = "true" ] && extra+=" | 故障转移"
-  [ -n "$OUT_IP" ] && extra+=" | 出口 $OUT_IP"
-  [ -n "$OUT_IFACE" ] && extra+=" | 出口网卡 $OUT_IFACE"
-  [ -n "$NOTE" ] && extra+=" | 备注: $NOTE"
+  local name="${RULE_NAME:-未命名}"
   if [ "$ENABLED" = "true" ]; then
-    echo -e "  • ${GREEN}${RULE_NAME:-规则$id}${NC}: $entry → $targets$extra"
+    echo -e "  • ${GREEN}[$id]${NC} ${GREEN}$name${NC}: $entry → $REMOTE$extra"
   else
-    echo -e "  • ${GRAY}${RULE_NAME:-规则$id}${NC}: $entry → $targets$extra (已禁用)"
+    echo -e "  • ${GRAY}[$id] $name: $entry → $REMOTE$extra (已禁用)${NC}"
   fi
 }
 
@@ -595,12 +612,13 @@ pick_rule() {
   # 列出规则并让用户选一个；回车返回，echo 选中的 ID
   local ids id
   ids=$(list_rule_ids)
-  if [ -z "$ids" ]; then echo "" >&2; return 1; fi
+  if [ -z "$ids" ]; then echo "暂无配置" >&2; return 1; fi
   for id in $ids; do rule_line "$id"; done >&2
+  echo "" >&2
   local sel
-  read -r -p "请输入规则 ID（回车返回）: " sel || return 1
+  read -r -p "请输入规则 ID (回车返回): " sel || return 1
   [ -n "$sel" ] || return 1
-  [ -f "$(rule_file "$sel")" ] || return 1
+  [ -f "$(rule_file "$sel")" ] || { echo -e "${RED}规则 ID 不存在${NC}" >&2; return 1; }
   echo "$sel"
 }
 
@@ -628,35 +646,80 @@ delete_rule() {
 
 edit_rule_menu() {
   local id="$1"
-  load_rule "$(rule_file "$id")" || { msg_err "规则不存在"; return 1; }
-  local rid="$RULE_ID" ctime="$CREATED_TIME"
+  load_rule "$(rule_file "$id")" || { echo -e "${RED}规则不存在${NC}"; return 1; }
+
+  echo -e "${YELLOW}=== 编辑规则 [$id] ${RULE_NAME:-未命名} ===${NC}"
+  echo ""
+  local v
+
+  # 本地监听端口
   while true; do
-    msg_line
-    echo -e "${B}编辑规则 [$id]${NC}"
-    msg_line
-    print_rule_vars
-    msg_line
-    echo "  1) 名称      2) 协议      3) 入口端口    4) 入口 IP"
-    echo "  5) 入口网卡  6) 目标      7) 均衡模式    8) 权重"
-    echo "  9) 出口 IP   10) 出口网卡  11) 故障转移   12) 备注"
-    echo "  0) 返回（保存并应用）"
-    rd "修改项: " o
-    case "$o" in
-      1) rd "名称 [$RULE_NAME]: " v; [ -n "$v" ] && RULE_NAME="$v" ;;
-      2) ask_protocol "$PROTOCOL" ;;
-      3) rd "入口端口 [$LISTEN_PORT]: " v; valid_port "$v" && LISTEN_PORT="$v" || msg_warn "非法端口" ;;
-      4) rd "入口 IP [$LISTEN_IP]: " v; if [ -z "$v" ]; then LISTEN_IP=""; elif valid_ipv4 "$v"; then LISTEN_IP="$v"; else msg_warn "非法 IPv4"; fi ;;
-      5) rd "入口网卡 [$IN_IFACE]: " v; IN_IFACE="$v" ;;
-      6) ask_targets || true ;;
-      7) ask_balance ;;
-      8) rd "权重 [$WEIGHTS]: " v; WEIGHTS="$v" ;;
-      9) rd "出口 IP [$OUT_IP]: " v; if [ -z "$v" ]; then OUT_IP=""; elif valid_ipv4 "$v"; then OUT_IP="$v"; else msg_warn "非法 IPv4"; fi ;;
-      10) rd "出口网卡 [$OUT_IFACE]: " v; OUT_IFACE="$v" ;;
-      11) rd "故障转移 [y/N，当前 $FAILOVER]: " v; [[ "$v" =~ ^[Yy]$ ]] && FAILOVER="true"; [[ "$v" =~ ^[Nn]$ ]] && FAILOVER="false" ;;
-      12) rd "备注 [$NOTE]: " NOTE ;;
-      0) RULE_ID="$rid"; CREATED_TIME="$ctime"; save_current_rule; apply_nft; pause; return 0 ;;
-    esac
+    echo -ne "请输入本地监听端口 (客户端连接的端口，回车默认${GREEN}${LISTEN_PORT}${NC}): "
+    read -r v || v=""
+    [ -n "$v" ] || v="$LISTEN_PORT"
+    if valid_port "$v"; then LISTEN_PORT="$v"; break; fi
+    echo -e "${RED}无效端口号${NC}"
   done
+
+  # 入口网卡
+  echo -ne "入口网卡(客户端连接网卡,回车默认${GREEN}${IN_IFACE:-全部}${NC}): "
+  read -r v || v=""
+  v="$(echo "$v" | tr -d ' ')"
+  if [ -n "$v" ]; then
+    if valid_iface "$v"; then IN_IFACE="$v"; else echo -e "${RED}无效网卡名，保持原值${NC}"; fi
+  fi
+
+  echo ""
+  echo -e "${YELLOW}=== 出口服务器信息配置 ===${NC}"
+
+  # 目标 IP（可能多个）
+  local cur_ips cur_port
+  cur_ips=$(echo "$REMOTE" | awk -F, '{for(i=1;i<=NF;i++){split($i,a,":"); printf "%s%s", (i>1?",":""), a[1]}}')
+  cur_port=$(echo "$REMOTE" | awk -F, '{split($1,a,":"); print a[2]}')
+  while true; do
+    echo -ne "出口服务器的IP地址或域名(多IP用逗号分隔${cur_ips:+，回车默认 }${GREEN}${cur_ips}${NC}): "
+    read -r v || v=""
+    v="$(echo "$v" | tr -d ' ')"
+    [ -n "$v" ] || v="$cur_ips"
+    local ok=1 x
+    IFS=',' read -ra arr_ip <<< "$v"
+    for x in "${arr_ip[@]}"; do
+      if ! valid_ipv4 "$x" && ! [[ "$x" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+        echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
+      fi
+    done
+    [ "$ok" -eq 1 ] && { REMOTE_IP="$v"; break; }
+  done
+  while true; do
+    echo -ne "出口服务器的监听端口(回车默认${GREEN}${cur_port}${NC}): "
+    read -r v || v=""
+    [ -n "$v" ] || v="$cur_port"
+    if valid_port "$v"; then REMOTE_PORT="$v"; break; fi
+    echo -e "${RED}无效端口号${NC}"
+  done
+  REMOTE=""
+  IFS=',' read -ra arr_ip <<< "$REMOTE_IP"
+  for x in "${arr_ip[@]}"; do
+    [ -n "$REMOTE" ] && REMOTE+=","
+    REMOTE+="$x:$REMOTE_PORT"
+  done
+  local cnt="${#arr_ip[@]}"
+  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; else ask_balance "$cnt"; fi
+
+  ask_protocol "$PROTOCOL"
+
+  echo ""
+  echo -ne "规则名称(备注，回车跳过${RULE_NAME:+，当前 $RULE_NAME}): "
+  read -r v || v=""
+  [ -n "$v" ] && RULE_NAME="$v"
+
+  save_current_rule
+  if apply_nft; then
+    echo -e "${GREEN}✓ 配置已更新${NC}"
+  else
+    echo -e "${RED}✗ 配置已保存，但 nft 加载失败（见上方报错）${NC}"
+  fi
+  sleep 1
 }
 
 # ─────────────────────────── 状态 / 1Panel ───────────────────────────
@@ -848,6 +911,68 @@ EOF
 }
 
 
+failover_menu() {
+  while true; do
+    clear
+    echo -e "${GREEN}=== 故障转移 ===${NC}"
+    echo -e "每 5 秒 TCP 探活；连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复"
+    echo ""
+    local ids id
+    ids=$(list_rule_ids)
+    if [ -n "$ids" ]; then
+      echo -e "${BLUE}当前配置:${NC}"
+      for id in $ids; do
+        load_rule "$(rule_file "$id")" || continue
+        if [ "$FAILOVER" = "true" ]; then
+          echo -e "  • [${GREEN}$id${NC}] ${RULE_NAME:-未命名}: 故障转移 ${GREEN}已开启${NC}"
+        else
+          echo -e "  • [${GRAY}$id${NC}] ${RULE_NAME:-未命名}: 故障转移 ${GRAY}未开启${NC}"
+        fi
+      done
+    else
+      echo -e "${BLUE}暂无配置${NC}"
+    fi
+    echo ""
+    if [ -f "$HEALTH_FILE" ] && [ -s "$HEALTH_FILE" ]; then
+      echo -e "${BLUE}当前健康状态:${NC}"
+      while IFS='|' read -r hid htarget hstatus _; do
+        case "$hid" in ''|\#*) continue ;; esac
+        if [ "$hstatus" = "failed" ]; then
+          echo -e "  • [${YELLOW}$hid${NC}] $htarget ${RED}不可用${NC}"
+        else
+          echo -e "  • [${GREEN}$hid${NC}] $htarget ${GREEN}正常${NC}"
+        fi
+      done < "$HEALTH_FILE"
+      echo ""
+    fi
+    echo "请选择操作:"
+    echo -e "${GREEN}1.${NC} 开启/关闭规则故障转移"
+    echo -e "${GREEN}2.${NC} 立即检查一次"
+    echo -e "${GREEN}0.${NC} 返回主菜单"
+    echo ""
+    rd "请输入选择 [0-2]: " o
+    echo ""
+    case "$o" in
+      1)
+        local sid
+        sid=$(pick_rule) || continue
+        load_rule "$(rule_file "$sid")" || continue
+        if [ "$FAILOVER" = "true" ]; then FAILOVER="false"; else FAILOVER="true"; fi
+        save_current_rule
+        apply_nft
+        echo -e "${GREEN}✓ 规则 [$sid] 故障转移: $FAILOVER${NC}"
+        sleep 1
+        ;;
+      2)
+        if [ -x "$HEALTH_SCRIPT" ]; then "$HEALTH_SCRIPT"; echo -e "${GREEN}✓ 已检查${NC}"; else ensure_health_module; fi
+        sleep 1
+        ;;
+      "") continue ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
 show_brief_status() {
   local ids id enabled=0 disabled=0 ports=""
   ids=$(list_rule_ids)
@@ -907,12 +1032,13 @@ main_menu() {
     echo -e "${GREEN}2.${NC} 编辑现有规则"
     echo -e "${GREEN}3.${NC} 删除配置"
     echo -e "${GREEN}4.${NC} 启用/禁用规则"
-    echo -e "${BLUE}5.${NC} 查看运行状态"
-    echo -e "${GREEN}6.${NC} 重载规则（立即生效）"
-    echo -e "${GREEN}7.${NC} 一键导出/导入配置"
+    echo -e "${BLUE}5.${NC} 故障转移"
+    echo -e "${BLUE}6.${NC} 查看运行状态"
+    echo -e "${GREEN}7.${NC} 重载规则（立即生效）"
+    echo -e "${GREEN}8.${NC} 一键导出/导入配置"
     echo -e "${YELLOW}0.${NC} 退出"
     echo ""
-    rd "请输入选择 [0-7]: " o
+    rd "请输入选择 [0-8]: " o
     echo ""
     case "$o" in
       "") continue ;;
@@ -920,9 +1046,10 @@ main_menu() {
       2) id=$(pick_rule) && edit_rule_menu "$id" ;;
       3) id=$(pick_rule) && delete_rule "$id" ;;
       4) id=$(pick_rule) && toggle_rule "$id" ;;
-      5) show_status ;;
-      6) apply_nft; pause ;;
-      7) echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
+      5) failover_menu ;;
+      6) show_status ;;
+      7) apply_nft; pause ;;
+      8) echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
       0) echo -e "${BLUE}感谢使用 nf！${NC}"; exit 0 ;;
     esac
   done

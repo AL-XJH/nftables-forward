@@ -26,9 +26,9 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/instal
 
 - TCP / UDP / 双协议 逐端口 DNAT，内核转发
 - 入口 IP（不填=本机任意 IP）、入口网卡可选
-- 多目标 + 负载均衡：轮询（`numgen inc mod N`）/ 源 IP 哈希（`jhash ip saddr mod N`），支持权重
+- 多目标 + 负载均衡：出口 IP 用逗号分隔多个，添加时问均衡方式（轮询 / 源 IP 哈希）和权重
 - 出口 IP（不填自动解析出口源地址写 `snat to`；解析不到时用 masquerade）、出口网卡可选
-- 故障转移：连续 2 次 TCP 探测失败摘除目标，连续 2 次成功且冷却 120 秒恢复；systemd 下用 timer，Alpine/OpenRC 下用后台循环服务，每 5 秒探测，状态变化时原子重载，不断已有连接（有规则启用故障转移时自动安装健康检查模块）
+- 故障转移：主菜单独立项，按规则开关；连续 2 次 TCP 探测失败摘除目标，连续 2 次成功且冷却 120 秒恢复；systemd 下用 timer，Alpine/OpenRC 下用后台循环服务，每 5 秒探测，状态变化时原子重载，不断已有连接
 - 规则备注、启用/禁用、一键导出/导入配置
 - 自动加速：flowtable 快路径（只对本工具标记的流生效；内核没有该表达式时自动回退）、本机 IP 集合匹配入口（`ip daddr @local4`）
 
