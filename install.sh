@@ -324,6 +324,14 @@ do_uninstall() {
   rm -f /etc/systemd/system/nf-refresh.service /etc/systemd/system/nf-refresh.timer
   rm -f /etc/init.d/nf /etc/init.d/nf-health /etc/init.d/nf-refresh "$HEALTH_LOOP" "$REFRESH_LOOP"
   "$NFT_BIN" delete table ip "$TABLE" >/dev/null 2>&1 || true
+  # 清掉安装时可能插过的 iptables 放行规则（FORWARD 默认 DROP 的机器）
+  if command -v iptables >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 5 ]; do
+      iptables -D FORWARD -m connmark --mark 0x6e6600/0xffffff00 -j ACCEPT >/dev/null 2>&1 || break
+      i=$((i + 1))
+    done
+  fi
   rm -rf "$CONF_DIR" "$BIN" "$HEALTH_SCRIPT" /etc/sysctl.d/99-nf.conf
   if [ -f /etc/sysctl.conf ]; then
     if [ -f /var/lib/nf/sysctl.state ]; then

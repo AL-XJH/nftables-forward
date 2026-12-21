@@ -111,6 +111,7 @@ load_settings() {
   [ -f "$SETTINGS_FILE" ] || return 0
   local line k v
   while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
     case "$line" in ''|'#'*) continue ;; esac
     [[ "$line" == *"="* ]] || continue
     k="${line%%=*}"; v="${line#*=}"
@@ -150,6 +151,7 @@ load_rule_from_file() {
   local f="$1" line k v
   [ -f "$f" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
     case "$line" in ''|'#'*) continue ;; esac
     [[ "$line" == *"="* ]] || continue
     k="${line%%=*}"; v="${line#*=}"
@@ -559,6 +561,8 @@ ensure_forward_accept() {
   fi
   if iptables -I FORWARD 1 -m connmark --mark 0x6e6600/0xffffff00 -j ACCEPT 2>/dev/null; then
     [ -z "$quiet" ] && msg_warn "本机 FORWARD 默认策略是 DROP，已插入 iptables 放行规则（匹配 ct mark 0x6e66xx）"
+  else
+    [ -z "$quiet" ] && msg_warn "FORWARD 默认策略是 DROP，但 iptables 放行规则插入失败（可能缺 xt_connmark），转发可能不通"
   fi
   return 0
 }
@@ -990,9 +994,14 @@ show_status() {
 
 # ─────────────────────────── 导出 / 导入 ───────────────────────────
 export_rules() {
-  local f="/root/nf-export-$(date '+%Y%m%d-%H%M%S').tar.gz"
+  local base="${HOME:-/root}"
+  local f="$base/nf-export-$(date '+%Y%m%d-%H%M%S').tar.gz"
   [ -d "$RULES_DIR" ] || { msg_err "无规则目录"; return 1; }
-  tar czf "$f" -C "$CONF_DIR" rules 2>/dev/null && msg_ok "已导出: $f"
+  if tar czf "$f" -C "$CONF_DIR" rules 2>/dev/null; then
+    msg_ok "已导出: $f"
+  else
+    msg_err "导出失败: $f"
+  fi
   pause
 }
 
@@ -1024,6 +1033,17 @@ import_rules() {
   rm -f "$RULES_DIR"/rule-*.conf
   cp -f "$tmpd"/rules/rule-*.conf "$RULES_DIR"/ 2>/dev/null || true
   rm -rf "$tmpd"
+  # 复制完整性校验：文件数对不上就别提交，直接还原
+  local after=0
+  for f in "$RULES_DIR"/rule-*.conf; do [ -f "$f" ] && after=$((after + 1)); done
+  if [ "$after" -ne "$n" ]; then
+    msg_err "复制后有 $after/$n 个规则文件，导入中止并恢复原配置"
+    rules_restore
+    apply_nft --quiet || true
+    [ -n "${SNAP_DIR:-}" ] && rm -rf "$SNAP_DIR"; SNAP_DIR=""
+    pause
+    return 1
+  fi
   if commit_or_rollback; then
     msg_ok "导入完成，规则数: $(list_rule_ids | wc -l)"
   else
@@ -1064,6 +1084,7 @@ load_rule_from_file() {
   local f="$1" line k v
   [ -f "$f" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
     case "$line" in ''|'#'*) continue ;; esac
     [[ "$line" == *"="* ]] || continue
     k="${line%%=*}"; v="${line#*=}"
@@ -1385,10 +1406,17 @@ cmd_refresh() {
 }
 
 cmd_boot() {
-  # 开机用：域名可能还没解析出来、网卡 IPv4 可能还没到位，失败重试几次
-  local i
+  # 开机用：域名可能还没解析出来、网卡 IPv4 可能还没到位。
+  # 有规则被跳过（比如解析失败）也当没就绪，重试；重试完仍不行再照常加载（带告警）
+  local i tmp
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    apply_nft --quiet && return 0
+    tmp=$(mktemp "${NFT_FILE}.boot.XXXXXX" 2>/dev/null) || tmp="${NFT_FILE}.boot.$$"
+    if generate_nft_body > "$tmp" 2>/dev/null && [ -z "${RENDER_WARNINGS:-}" ]; then
+      rm -f "$tmp"
+      apply_nft --quiet && return 0
+    else
+      rm -f "$tmp"
+    fi
     sleep 3
   done
   apply_nft
