@@ -1585,43 +1585,58 @@ EOF
 failover_menu() {
   while true; do
     clear 2>/dev/null || true
-    echo -e "${GREEN}=== 故障转移 ===${NC}"
-    echo -e "每 5 秒探活（TCP 连通 / 纯 UDP 用 nc）；连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复"
-    echo -e "多目标规则在添加/编辑时的负载均衡那一步就能顺便开；这里可查看状态、单独开关或立即检查"
+    echo -e "${GREEN}=== 负载均衡管理(按端口组管理) ===${NC}"
     echo ""
-    local ids id
+    load_health
+    local ids id any=0
     ids=$(list_rule_ids)
-    if [ -n "$ids" ]; then
-      echo -e "${BLUE}当前配置:${NC}"
-      for id in $ids; do
-        load_rule "$(rule_file "$id")" || continue
-        local tcnt; tcnt=$(target_count)
-        if [ "$tcnt" -le 1 ]; then
-          echo -e "  • [${GRAY}$id${NC}] ${RULE_NAME:-未命名}: 单目标规则，无需故障转移"
-        elif [ "$FAILOVER" = "true" ]; then
-          echo -e "  • [${GREEN}$id${NC}] ${RULE_NAME:-未命名}: 故障转移 ${GREEN}已开启${NC}"
-        else
-          echo -e "  • [${GRAY}$id${NC}] ${RULE_NAME:-未命名}: 故障转移 ${GRAY}未开启${NC}"
-        fi
+    echo -e "${BLUE}中转服务器:${NC}"
+    for id in $ids; do
+      load_rule "$(rule_file "$id")" || continue
+      local tcnt; tcnt=$(target_count)
+      [ "$tcnt" -ge 2 ] || continue
+      any=1
+      local mode="未开启均衡"
+      [ "$BALANCE" = "roundrobin" ] && mode="轮询"
+      [ "$BALANCE" = "iphash" ] && mode="源IP哈希"
+      local fo_tag=""
+      [ "$FAILOVER" = "true" ] && fo_tag=" | 故障转移已开"
+      echo -e "  ${GREEN}端口 $LISTEN_PORT${NC}: ${RULE_NAME:-未命名} [ [$mode] ] - $tcnt 个服务器$fo_tag"
+      # 目标列表：权重 / 百分比 / 健康状态
+      local -a _ts _ws
+      IFS=',' read -ra _ts <<< "$REMOTE"
+      if [ -n "$WEIGHTS" ]; then IFS=',' read -ra _ws <<< "$WEIGHTS"; else _ws=(); fi
+      local total=0 i _h _p _w
+      for ((i = 0; i < ${#_ts[@]}; i++)); do
+        _w="$(printf '%s' "${_ws[$i]:-1}" | tr -d ' ')"
+        [[ "$_w" =~ ^[0-9]+$ ]] || _w=1
+        total=$((total + _w))
       done
-    else
-      echo -e "${BLUE}暂无配置${NC}"
-    fi
-    echo ""
-    if [ -f "$HEALTH_FILE" ] && [ -s "$HEALTH_FILE" ]; then
-      echo -e "${BLUE}当前健康状态:${NC}"
-      while IFS='|' read -r hid htarget hstatus _; do
-        case "$hid" in ''|\#*) continue ;; esac
-        if [ "$hstatus" = "failed" ]; then
-          echo -e "  • [${YELLOW}$hid${NC}] $htarget ${RED}不可用${NC}"
-        else
-          echo -e "  • [${GREEN}$hid${NC}] $htarget ${GREEN}正常${NC}"
+      for ((i = 0; i < ${#_ts[@]}; i++)); do
+        IFS='|' read -r _h _p < <(split_target "$(printf '%s' "${_ts[$i]}" | tr -d ' ')")
+        _w="$(printf '%s' "${_ws[$i]:-1}" | tr -d ' ')"
+        [[ "$_w" =~ ^[0-9]+$ ]] || _w=1
+        local pct tok htag=""
+        pct=$(awk -v w="$_w" -v t="$total" 'BEGIN{ if (t>0) printf "%.1f", w*100/t; else print "0.0" }')
+        tok=$(format_target "$_h" "$_p")
+        if [ "$FAILOVER" = "true" ]; then
+          case "${HEALTH_STATUS["${id}|${tok}"]:-healthy}" in
+            failed) htag=" ${RED}[故障]${NC}" ;;
+            *) htag=" ${GREEN}[健康]${NC}" ;;
+          esac
         fi
-      done < "$HEALTH_FILE"
+        echo -e "    $((i + 1)). ${tok} [权重: $_w] ($pct%)${htag}"
+      done
+      echo ""
+    done
+    if [ "$any" -eq 0 ]; then
+      echo -e "  ${BLUE}暂无多目标（负载均衡）规则${NC}"
       echo ""
     fi
+    echo -e "${BLUE}说明:${NC} 每 5 秒探活（TCP / 纯 UDP 用 nc），连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复；故障转移默认随多目标开启"
+    echo ""
     echo "请选择操作:"
-    echo -e "${GREEN}1.${NC} 开启/关闭规则故障转移"
+    echo -e "${GREEN}1.${NC} 开启/关闭故障转移"
     echo -e "${GREEN}2.${NC} 立即检查一次"
     echo -e "${GREEN}0.${NC} 返回主菜单"
     echo ""
@@ -1634,7 +1649,6 @@ failover_menu() {
         load_rule "$(rule_file "$sid")" || continue
         if [ "$(target_count)" -le 1 ]; then
           if [ "$FAILOVER" = "true" ]; then
-            # 历史遗留的单目标 FAILOVER=true：顺手清掉
             FAILOVER="false"
             rules_snapshot
             save_current_rule
@@ -1726,7 +1740,7 @@ main_menu() {
     echo -e "${GREEN}1.${NC} 添加规则"
     echo -e "${GREEN}2.${NC} 编辑规则"
     echo -e "${GREEN}3.${NC} 删除规则"
-    echo -e "${BLUE}4.${NC} 故障转移"
+    echo -e "${BLUE}4.${NC} 负载均衡管理"
     echo -e "${BLUE}5.${NC} 查看状态"
     echo -e "${GREEN}6.${NC} 重载规则"
     echo -e "${GREEN}7.${NC} 导入/导出"
