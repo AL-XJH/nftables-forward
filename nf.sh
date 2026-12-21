@@ -1699,7 +1699,10 @@ show_brief_status() {
   fi
   if [ $((enabled + disabled)) -gt 0 ]; then
     echo -e "转发规则: ${GREEN}$enabled${NC} 启用 / ${YELLOW}$disabled${NC} 禁用 / 共 $((enabled + disabled)) 条"
-    [ -n "$ports" ] && echo -e "入口端口: $ports"
+    if [ -n "$ports" ]; then
+      ports=$(printf '%s\n' $ports | sort -n -u | tr '\n' ' ')
+      echo -e "入口端口: $ports"
+    fi
     [ "$failover_n" -gt 0 ] && echo -e "故障转移: ${GREEN}$failover_n${NC} 条开启"
   else
     echo -e "转发规则: ${BLUE}暂无${NC}"
