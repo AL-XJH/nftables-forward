@@ -1585,7 +1585,7 @@ EOF
 failover_menu() {
   while true; do
     clear 2>/dev/null || true
-    echo -e "${GREEN}=== 负载均衡管理(按端口组管理) ===${NC}"
+    echo -e "${GREEN}=== 负载均衡管理 ===${NC}"
     echo ""
     load_health
     local ids id any=0
