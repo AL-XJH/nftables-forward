@@ -1059,8 +1059,18 @@ find_mergeable_rule() {
 # 把新目标并入已有规则，成为多目标负载均衡组（原版按端口组管理的行为）
 merge_targets_into_rule() {
   local cid="$1" new_remote="$2"
+  local n_lip="${LISTEN_IP:-}" n_in="${IN_IFACE:-}" n_outip="${OUT_IP:-}" n_outif="${OUT_IFACE:-}"
   rules_snapshot
   load_rule "$(rule_file "$cid")" || return 1
+  # 高级项（入口 IP / 入口网卡 / 出口 IP / 出口网卡）整组统一，强制沿用已有规则的设置
+  local diffs=""
+  [ -n "$n_lip" ] && [ "$n_lip" != "${LISTEN_IP:-}" ] && diffs+="入口IP "
+  [ -n "$n_in" ] && [ "$n_in" != "${IN_IFACE:-}" ] && diffs+="入口网卡 "
+  [ -n "$n_outip" ] && [ "$n_outip" != "${OUT_IP:-}" ] && diffs+="出口IP "
+  [ -n "$n_outif" ] && [ "$n_outif" != "${OUT_IFACE:-}" ] && diffs+="出口网卡 "
+  if [ -n "$diffs" ]; then
+    echo -e "${YELLOW}! 同端口高级项必须统一：${diffs}沿用规则 [$cid] 的设置${NC}"
+  fi
   local -a old_t new_t
   IFS=',' read -ra old_t <<< "$REMOTE"
   IFS=',' read -ra new_t <<< "$new_remote"
