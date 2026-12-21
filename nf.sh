@@ -71,8 +71,10 @@ valid_host() {
   [[ "$h" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?\.?$ ]]
 }
 valid_rule_id() {
-  [[ "$1" =~ ^[0-9]+$ ]] || return 1
-  local n=$((10#$1))
+  local v="$1"
+  [[ "$v" =~ ^[0-9]+$ ]] || return 1
+  [ "${#v}" -le 3 ] || return 1
+  local n=$((10#$v))
   [ "$n" -ge 1 ] && [ "$n" -le 255 ]
 }
 valid_target() {
@@ -847,7 +849,10 @@ pick_rule() {
   local sel
   read -r -p "请输入规则 ID (回车返回): " sel || return 1
   [ -n "$sel" ] || return 1
-  [ -f "$(rule_file "$sel")" ] || { echo -e "${RED}规则 ID 不存在${NC}" >&2; return 1; }
+  if ! valid_rule_id "$sel" || [ ! -f "$(rule_file "$sel")" ]; then
+    echo -e "${RED}规则 ID 不存在${NC}" >&2
+    return 1
+  fi
   echo "$sel"
 }
 
