@@ -68,7 +68,13 @@ valid_ipv6() {
   local a="$1" seg n
   [[ "$a" == *:* ]] || return 1
   [[ "$a" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-  case "$a" in *::*::*) return 1 ;; esac
+  case "$a" in *::*::*|*:::) return 1 ;; esac
+  case "$a" in
+    *::) ;;
+    *:) return 1 ;;
+    ::*) ;;
+    :*) return 1 ;;
+  esac
   if [[ "$a" == *"::"* ]]; then
     n=0
     local left="${a%%::*}" right="${a#*::}"
@@ -869,6 +875,7 @@ rules_snapshot() {
   return 0
 }
 rules_restore() {
+  [ -n "${SNAP_DIR:-}" ] && [ -d "$SNAP_DIR" ] || return 1
   rm -f "$RULES_DIR"/rule-*.conf 2>/dev/null
   [ -n "${SNAP_DIR:-}" ] && [ -d "$SNAP_DIR" ] && cp -a "$SNAP_DIR/." "$RULES_DIR/" 2>/dev/null
   return 0
@@ -905,13 +912,19 @@ validate_rule_file() {
     if [ -n "$OUT_IFACE" ] && ! valid_iface_name "$OUT_IFACE"; then echo "出口网卡名非法"; exit 1; fi
     [ -n "$REMOTE" ] || { echo "目标为空"; exit 1; }
     IFS=',' read -ra _ts <<< "$REMOTE"
+    local _h4=0 _h6=0 _th _tp
     for _t in "${_ts[@]}"; do
       _t="$(printf '%s' "$_t" | tr -d ' ')"
       [ -n "$_t" ] || { echo "目标列表有空项"; exit 1; }
       valid_target "$_t" || { echo "目标非法: $_t"; exit 1; }
+      IFS='|' read -r _th _tp < <(split_target "$_t")
+      valid_ipv4 "$_th" && _h4=1
+      valid_ipv6 "$_th" && _h6=1
     done
+    if [ "$_h4" = "1" ] && [ "$_h6" = "1" ]; then echo "v4/v6 目标不能混用"; exit 1; fi
     if [ -n "$WEIGHTS" ]; then
       IFS=',' read -ra _ws <<< "$WEIGHTS"
+      [ "${#_ws[@]}" -eq "${#_ts[@]}" ] || { echo "权重个数(${#_ws[@]})与目标个数(${#_ts[@]})不一致"; exit 1; }
       for _w in "${_ws[@]}"; do
         _w="$(printf '%s' "$_w" | tr -d ' ')"
         [[ "$_w" =~ ^[1-9][0-9]*$ ]] && [ "$_w" -le 16 ] || { echo "权重非法: $_w"; exit 1; }
@@ -1068,8 +1081,8 @@ find_mergeable_rule() {
     [ "$cid" = "$self" ] && continue
     load_rule "$(rule_file "$cid")" || continue
     [ "$ENABLED" = "true" ] || continue
-    cport="$LISTEN_PORT"; cproto="$PROTOCOL"; clip="$LISTEN_IP"
-    [ "$cport" = "$port" ] && [ "$clip" = "$lip" ] || continue
+    cport="$LISTEN_PORT"; cproto="$PROTOCOL"
+    [ "$cport" = "$port" ] || continue
     if [ "$cproto" = "$proto" ] || [ "$cproto" = "both" ] || [ "$proto" = "both" ]; then
       # 目标族不同的不合并（v4 与 v6 各自独立成表）
       cfam=$(remote_family "$REMOTE")
@@ -1085,7 +1098,7 @@ merge_targets_into_rule() {
   local cid="$1" new_remote="$2"
   local n_lip="${LISTEN_IP:-}" n_in="${IN_IFACE:-}" n_outip="${OUT_IP:-}" n_outif="${OUT_IFACE:-}"
   rules_snapshot
-  load_rule "$(rule_file "$cid")" || return 1
+  load_rule "$(rule_file "$cid")" || { [ -n "${SNAP_DIR:-}" ] && rm -rf "$SNAP_DIR"; SNAP_DIR=""; return 1; }
   # 高级项（入口 IP / 入口网卡 / 出口 IP / 出口网卡）整组统一，强制沿用已有规则的设置
   local diffs=""
   [ -n "$n_lip" ] && [ "$n_lip" != "${LISTEN_IP:-}" ] && diffs+="入口IP "
@@ -1109,6 +1122,7 @@ merge_targets_into_rule() {
   done
   if [ "$add" -eq 0 ]; then
     echo -e "${YELLOW}目标已存在于规则 [$cid]，未重复添加${NC}"
+    [ -n "${SNAP_DIR:-}" ] && rm -rf "$SNAP_DIR"; SNAP_DIR=""
     return 0
   fi
   REMOTE="$merged"
@@ -1250,7 +1264,7 @@ edit_rule_menu() {
 
   echo -e "${YELLOW}=== 编辑规则 [$id] ${RULE_NAME:-未命名} ===${NC}"
   echo ""
-  local v
+  local v _old_cnt; _old_cnt=$(target_count)
 
   # 本地监听端口
   while true; do
@@ -1333,7 +1347,13 @@ edit_rule_menu() {
     REMOTE+="$tok"
   done
   local cnt="${#arr_ip[@]}"
-  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; FAILOVER="false"; else ask_balance "$cnt"; fi
+  if [ "$cnt" -le 1 ]; then
+    BALANCE="off"; WEIGHTS=""; FAILOVER="false"
+  else
+    # 单目标改成多目标：故障转移默认打开（原本就是多目标且手动关掉的保持关）
+    if [ "${_old_cnt:-1}" -le 1 ]; then FAILOVER="true"; fi
+    ask_balance "$cnt"
+  fi
 
   # 入口/出口 IP 与目标族不一致时清掉（字面量能当场判断的）
   local _t0 _h0 _p0 _fam0=""
