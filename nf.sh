@@ -764,17 +764,22 @@ ask_targets() {
     [ -n "$t" ] || t="$def_ip"
     t="$(echo "$t" | tr -d ' ')"
     if [ -z "$t" ]; then echo "已返回"; return 1; fi
-    local ok=1 x xc norm=""
+    local ok=1 x xc norm="" has4=0 has6=0
     IFS=',' read -ra arr_ip <<< "$t"
     for x in "${arr_ip[@]}"; do
       xc="${x//[/}"; xc="${xc//]/}"
       if ! valid_host "$xc"; then
         echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
       else
+        valid_ipv4 "$xc" && has4=1
+        valid_ipv6 "$xc" && has6=1
         [ -n "$norm" ] && norm+=","
         norm+="$xc"
       fi
     done
+    if [ "$has4" = "1" ] && [ "$has6" = "1" ]; then
+      echo -e "${RED}IPv4 和 IPv6 目标不能混用${NC}"; ok=0
+    fi
     [ "$ok" -eq 1 ] && { REMOTE_IP="$norm"; break; }
   done
   while true; do
@@ -1180,15 +1185,21 @@ edit_rule_menu() {
     [ -n "$v" ] || v="$cur_ips"
     local ok=1 x xc norm=""
     IFS=',' read -ra arr_ip <<< "$v"
+    local has4=0 has6=0
     for x in "${arr_ip[@]}"; do
       xc="${x//[/}"; xc="${xc//]/}"
       if ! valid_host "$xc"; then
         echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
       else
+        valid_ipv4 "$xc" && has4=1
+        valid_ipv6 "$xc" && has6=1
         [ -n "$norm" ] && norm+=","
         norm+="$xc"
       fi
     done
+    if [ "$has4" = "1" ] && [ "$has6" = "1" ]; then
+      echo -e "${RED}IPv4 和 IPv6 目标不能混用${NC}"; ok=0
+    fi
     [ "$ok" -eq 1 ] && { REMOTE_IP="$norm"; break; }
   done
   while true; do
