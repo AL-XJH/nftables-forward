@@ -54,7 +54,7 @@ need_pkgs() {
   if command -v apk >/dev/null 2>&1; then
     command -v nft >/dev/null 2>&1 || pkgs="$pkgs nftables"
     command -v bash >/dev/null 2>&1 || pkgs="$pkgs bash"
-    command -v ip >/dev/null 2>&1 || pkgs="$pkgs iproute2"
+    apk info -e iproute2 >/dev/null 2>&1 || pkgs="$pkgs iproute2"
     command -v tar >/dev/null 2>&1 || pkgs="$pkgs tar"
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || pkgs="$pkgs curl"
     [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"

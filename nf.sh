@@ -242,6 +242,7 @@ parse_targets() {
     [ -n "$h" ] || continue
     T_HOSTS+=("${h%:*}"); T_PORTS+=("${h##*:}")
     w="${weights[$i]:-}"
+    w="$(echo "$w" | tr -d ' ')"
     [ -n "$w" ] || w=1
     T_WEIGHTS+=("$w")
     i=$((i + 1))
@@ -577,7 +578,7 @@ ask_targets() {
     local ok=1 x
     IFS=',' read -ra arr_ip <<< "$t"
     for x in "${arr_ip[@]}"; do
-      if ! valid_ipv4 "$x" && ! [[ "$x" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+      if ! valid_host "$x"; then
         echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
       fi
     done
@@ -894,7 +895,7 @@ edit_rule_menu() {
     local ok=1 x
     IFS=',' read -ra arr_ip <<< "$v"
     for x in "${arr_ip[@]}"; do
-      if ! valid_ipv4 "$x" && ! [[ "$x" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+      if ! valid_host "$x"; then
         echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
       fi
     done
@@ -961,7 +962,7 @@ show_status() {
   fi
   echo ""
   nft list table ip "$TABLE" 2>/dev/null | sed 's/^/  /'
-  pause
+  if [ "${1:-}" != "nopause" ] && [ -t 0 ]; then pause; fi
 }
 
 # ─────────────────────────── 导出 / 导入 ───────────────────────────
@@ -1191,7 +1192,7 @@ failover_menu() {
   while true; do
     clear
     echo -e "${GREEN}=== 故障转移 ===${NC}"
-    echo -e "每 5 秒 TCP 探活；连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复"
+    echo -e "每 5 秒探活（TCP 连通 / 纯 UDP 用 nc）；连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复"
     echo ""
     local ids id
     ids=$(list_rule_ids)
@@ -1267,8 +1268,10 @@ show_brief_status() {
     echo -e "服务状态: ${GREEN}●${NC} 运行中"
   elif [ "$enabled" -eq 0 ] && [ "$disabled" -eq 0 ]; then
     echo -e "服务状态: ${YELLOW}●${NC} 未配置（先添加转发规则）"
-  else
+  elif [ "$enabled" -eq 0 ]; then
     echo -e "服务状态: ${RED}●${NC} 已停止（没有启用的规则）"
+  else
+    echo -e "服务状态: ${RED}●${NC} 未加载（执行 nf render 查看报错）"
   fi
   if [ $((enabled + disabled)) -gt 0 ]; then
     echo -e "转发规则: ${GREEN}$enabled${NC} 启用 / ${YELLOW}$disabled${NC} 禁用 / 共 $((enabled + disabled)) 条"
@@ -1325,7 +1328,7 @@ main_menu() {
       3) id=$(pick_rule) && delete_rule "$id" ;;
       4) id=$(pick_rule) && toggle_rule "$id" ;;
       5) failover_menu ;;
-      6) show_status ;;
+      6) show_status pause ;;
       7) apply_nft; pause ;;
       8) local e=""; echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
       0) echo -e "${BLUE}感谢使用 nf！${NC}"; exit 0 ;;
@@ -1347,6 +1350,8 @@ cmd_refresh() {
   local tmp
   tmp=$(mktemp "${NFT_FILE}.chk.XXXXXX" 2>/dev/null) || tmp="${NFT_FILE}.chk.$$"
   if ! generate_nft_body > "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
+  # 有规则被跳过（比如 DNS 抽风解析不了）时保持旧表，不拿残缺规则覆盖
+  if [ -n "${RENDER_WARNINGS:-}" ]; then rm -f "$tmp"; return 0; fi
   if [ -f "$NFT_FILE" ] && cmp -s "$tmp" "$NFT_FILE"; then rm -f "$tmp"; return 0; fi
   rm -f "$tmp"
   apply_nft --quiet
@@ -1380,7 +1385,7 @@ main() {
     boot) shift || true; cmd_boot "$@" ;;
     refresh) cmd_refresh ;;
     list) cmd_list ;;
-    status) show_status ;;
+    status) show_status nopause ;;
     version) echo "nf $SCRIPT_VERSION" ;;
     *) echo "用法: nf [menu|render [--quiet]|boot|refresh|list|status|version]" ;;
   esac
