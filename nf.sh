@@ -995,7 +995,7 @@ add_rule_wizard() {
   IFS='|' read -r _h _t < <(split_target "${REMOTE%%,*}")
   if valid_ipv4 "$_h" || valid_ipv6 "$_h"; then _ip="$_h"
   else _ip=$(resolve_ipv4 "$_h" 2>/dev/null || resolve_ipv6 "$_h" 2>/dev/null || echo "$_h"); fi
-  if NF_H="$_ip" NF_P="$_t" bash -c 'timeout 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""' 2>/dev/null; then
+  if NF_H="$_ip" NF_P="$_t" timeout --foreground 3 bash -c 'exec 3<>"/dev/tcp/$NF_H/$NF_P"' 2>/dev/null; then
     echo -e "${GREEN}✓ 连接测试成功！${NC}"
   else
     echo -e "${YELLOW}! 连接测试失败(出口机未启动或端口不对也能继续添加)${NC}"
@@ -1394,16 +1394,17 @@ SUCC_THRESHOLD=2
 COOLDOWN=120
 
 probe() {
-  # 通过环境变量传 host/port 给内层 bash（避免二次解析），外层独立 bash 收掉 timeout 的 Terminated 噪声
+  # 通过环境变量传 host/port 给内层 bash（避免二次解析）；--foreground 让 timeout 不切进程组，
+  # 避免 bash 打 "Terminated" 噪声
   local host="$1" port="$2"
-  NF_H="$host" NF_P="$port" bash -c 'timeout 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""' 2>/dev/null
+  NF_H="$host" NF_P="$port" timeout --foreground 3 bash -c 'exec 3<>"/dev/tcp/$NF_H/$NF_P"' 2>/dev/null
 }
 
 probe_udp() {
   # 纯 UDP 规则没有 TCP 握手，只能 nc -zu 粗测；没有 nc 时视为正常，不误摘除
   local host="$1" port="$2"
   command -v nc >/dev/null 2>&1 || return 0
-  NF_H="$host" NF_P="$port" bash -c 'timeout 3 nc -zu "$NF_H" "$NF_P"' 2>/dev/null
+  NF_H="$host" NF_P="$port" timeout --foreground 3 nc -zu "$NF_H" "$NF_P" 2>/dev/null
 }
 
 load_rule_from_file() {
