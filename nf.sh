@@ -737,17 +737,17 @@ ask_protocol() {
   case "$cur" in tcp) d=2;; udp) d=3;; *) d=1;; esac
   echo ""
   echo -e "${YELLOW}=== 转发协议 ===${NC}"
-  echo -e "${GREEN}[1]${NC} TCP+UDP 双栈"
-  echo -e "${GREEN}[2]${NC} 仅 TCP"
-  echo -e "${GREEN}[3]${NC} 仅 UDP"
+  echo -e "${GREEN}[1]${NC} TCP+UDP"
+  echo -e "${GREEN}[2]${NC} TCP"
+  echo -e "${GREEN}[3]${NC} UDP"
   local i
   while true; do
     rd "请输入选择(回车默认${d}) [1-3]: " i
     i="${i:-$d}"
     case "$i" in
-      1) PROTOCOL="both"; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; return 0 ;;
-      2) PROTOCOL="tcp";  echo -e "${GREEN}已选择: 仅 TCP${NC}"; return 0 ;;
-      3) PROTOCOL="udp";  echo -e "${GREEN}已选择: 仅 UDP${NC}"; return 0 ;;
+      1) PROTOCOL="both"; return 0 ;;
+      2) PROTOCOL="tcp";  return 0 ;;
+      3) PROTOCOL="udp";  return 0 ;;
       *) echo -e "${RED}无效选择，请输入 1-3${NC}" ;;
     esac
   done
@@ -756,7 +756,7 @@ ask_protocol() {
 ask_targets() {
   # 目标 IP（可多个，逗号分隔）与端口分开输入；回车沿用作默认/返回
   echo ""
-  echo -e "${YELLOW}=== 出口服务器信息配置 ===${NC}"
+  echo -e "${YELLOW}=== 转发目标 ===${NC}"
   local def_ip="${REMOTE_IP:-}" def_port="${REMOTE_PORT:-}"
   if [ -z "$def_ip" ] && [ -n "$REMOTE" ]; then
     local _t0
@@ -769,7 +769,7 @@ ask_targets() {
   fi
   local t
   while true; do
-    rd "出口服务器的IP或域名(多IP逗号分隔)${def_ip:+，回车默认 $def_ip}: " t
+    rd "转发目标 IP 或域名(多IP逗号分隔)${def_ip:+，回车默认 $def_ip}: " t
     [ -n "$t" ] || t="$def_ip"
     t="$(echo "$t" | tr -d ' ')"
     if [ -z "$t" ]; then echo "已返回"; return 1; fi
@@ -792,7 +792,7 @@ ask_targets() {
     [ "$ok" -eq 1 ] && { REMOTE_IP="$norm"; break; }
   done
   while true; do
-    rd "出口服务器的监听端口${def_port:+，回车默认 $def_port}: " t
+    rd "转发目标端口${def_port:+，回车默认 $def_port}: " t
     [ -n "$t" ] || t="$def_port"
     if valid_port "$t"; then REMOTE_PORT="$t"; break; fi
     echo -e "${RED}无效端口号，请输入 1-65535${NC}"
@@ -820,9 +820,9 @@ ask_balance() {
   local cnt="$1" i w k
   echo ""
   echo -e "${YELLOW}=== 负载均衡 ===${NC}"
-  echo "检测到 $cnt 个目标 IP，负载均衡方式:"
-  echo -e "${GREEN}[1]${NC} 轮询(每条新连接依次分配)"
-  echo -e "${GREEN}[2]${NC} 源IP哈希(同一客户端固定一台)"
+  echo "负载均衡方式:"
+  echo -e "${GREEN}[1]${NC} 轮询"
+  echo -e "${GREEN}[2]${NC} 源IP哈希"
   local d=1
   [ "${BALANCE:-}" = "iphash" ] && d=2
   while true; do
@@ -840,7 +840,7 @@ ask_balance() {
     [ "${#_dw[@]}" -eq "$cnt" ] && def_w="$WEIGHTS"
   fi
   while true; do
-    rd "权重(逗号分隔，个数=$cnt，回车默认${def_w:-全 1}): " w
+    rd "权重(逗号分隔，回车默认${def_w:-全 1}): " w
     if [ -z "$w" ]; then
       w="$def_w"
       if [ -z "$w" ]; then
@@ -962,7 +962,7 @@ add_rule_wizard() {
   echo -e "${BLUE}回车使用随机端口${NC}"
   local p
   while true; do
-    rd "请输入本地监听端口 (客户端连接的端口): " p
+    rd "请输入本地监听端口: " p
     if [ -z "$p" ]; then p=$((RANDOM % 64512 + 1024)); fi
     if valid_port "$p"; then LISTEN_PORT="$p"; echo -e "${GREEN}监听端口设置为: $LISTEN_PORT${NC}"; break; fi
     echo -e "${RED}无效端口号，请输入 1-65535 之间的数字${NC}"
@@ -997,7 +997,7 @@ add_rule_wizard() {
   ask_protocol both
 
   echo ""
-  echo -e "${YELLOW}正在测试与出口服务器的连通性...${NC}"
+  echo -e "${YELLOW}正在测试连通性...${NC}"
   local _h _t _ip
   IFS='|' read -r _h _t < <(split_target "${REMOTE%%,*}")
   if valid_ipv4 "$_h" || valid_ipv6 "$_h"; then _ip="$_h"
@@ -1005,11 +1005,11 @@ add_rule_wizard() {
   if NF_H="$_ip" NF_P="$_t" timeout --foreground 3 bash -c 'exec 3<>"/dev/tcp/$NF_H/$NF_P"' 2>/dev/null; then
     echo -e "${GREEN}✓ 连接测试成功！${NC}"
   else
-    echo -e "${YELLOW}! 连接测试失败(出口机未启动或端口不对也能继续添加)${NC}"
+    echo -e "${YELLOW}! 连接测试失败${NC}"
   fi
   echo ""
   local n
-  rd "规则名称(备注，回车跳过): " n
+  rd "规则名称(回车跳过): " n
   RULE_NAME="$n"
 
   rules_snapshot
@@ -1230,7 +1230,7 @@ edit_rule_menu() {
 
   # 本地监听端口
   while true; do
-    echo -ne "请输入本地监听端口 (客户端连接的端口，回车默认${GREEN}${LISTEN_PORT}${NC}): "
+    echo -ne "本地监听端口(回车默认${GREEN}${LISTEN_PORT}${NC}): "
     read -r v || v=""
     [ -n "$v" ] || v="$LISTEN_PORT"
     if valid_port "$v"; then LISTEN_PORT="$v"; break; fi
@@ -1238,7 +1238,7 @@ edit_rule_menu() {
   done
 
   # 入口网卡（输入 - 清空为全部）
-  echo -ne "入口网卡(客户端连接网卡,回车默认${GREEN}${IN_IFACE:-全部}${NC},输入 - 清空): "
+  echo -ne "入口网卡(当前${GREEN}${IN_IFACE:-全部}${NC}，- 清空): "
   read -r v || v=""
   v="$(echo "$v" | tr -d ' ')"
   if [ "$v" = "-" ]; then
@@ -1253,7 +1253,7 @@ edit_rule_menu() {
   fi
 
   echo ""
-  echo -e "${YELLOW}=== 出口服务器信息配置 ===${NC}"
+  echo -e "${YELLOW}=== 转发目标 ===${NC}"
 
   # 目标 IP（可能多个，IPv6 带方括号或裸写都行）
   local cur_ips="" cur_port="" _t
@@ -1265,7 +1265,7 @@ edit_rule_menu() {
     [ -n "$cur_port" ] || cur_port="$_p0"
   done
   while true; do
-    echo -ne "出口服务器的IP地址或域名(多IP用逗号分隔${cur_ips:+，回车默认 }${GREEN}${cur_ips}${NC}): "
+    echo -ne "转发目标 IP 或域名(多IP逗号分隔${cur_ips:+，回车默认 }${GREEN}${cur_ips}${NC}): "
     read -r v || v=""
     v="$(echo "$v" | tr -d ' ')"
     [ -n "$v" ] || v="$cur_ips"
@@ -1289,7 +1289,7 @@ edit_rule_menu() {
     [ "$ok" -eq 1 ] && { REMOTE_IP="$norm"; break; }
   done
   while true; do
-    echo -ne "出口服务器的监听端口(回车默认${GREEN}${cur_port}${NC}): "
+    echo -ne "转发目标端口(回车默认${GREEN}${cur_port}${NC}): "
     read -r v || v=""
     [ -n "$v" ] || v="$cur_port"
     if valid_port "$v"; then REMOTE_PORT="$v"; break; fi
@@ -1324,7 +1324,7 @@ edit_rule_menu() {
   ask_protocol "$PROTOCOL"
 
   echo ""
-  echo -ne "出口网卡(回车默认${GREEN}${OUT_IFACE:-按路由}${NC},输入 - 清空): "
+  echo -ne "出口网卡(当前${GREEN}${OUT_IFACE:-按路由}${NC}，- 清空): "
   read -r v || v=""
   v="$(echo "$v" | tr -d ' ')"
   if [ "$v" = "-" ]; then
@@ -1339,7 +1339,7 @@ edit_rule_menu() {
   fi
 
   echo ""
-  echo -ne "规则名称(备注，回车保持不变${RULE_NAME:+，当前 $RULE_NAME}，输入 - 清空): "
+  echo -ne "规则名称(回车不变，- 清空): "
   read -r v || v=""
   if [ "$v" = "-" ]; then RULE_NAME=""; elif [ -n "$v" ]; then RULE_NAME="$v"; fi
 
