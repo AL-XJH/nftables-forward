@@ -988,6 +988,16 @@ add_rule_wizard() {
   local conflict _ow=""
   conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
   if [ -n "$conflict" ]; then
+    local merge_id
+    merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP" "$IN_IFACE" "$OUT_IP" "$OUT_IFACE")
+    if [ -n "$merge_id" ]; then
+      echo ""
+      if merge_targets_into_rule "$merge_id" "$REMOTE"; then
+        sleep 1
+        return 0
+      fi
+      return 0
+    fi
     echo ""
     echo -e "${RED}端口冲突: $conflict 已占用该端口${NC}"
     rd "仍然要添加（覆盖成同端口多规则）？[y/N]: " _ow
@@ -1035,6 +1045,64 @@ check_port_conflict() {
     fi
   done
   echo "$conflict"
+}
+
+# 同端口冲突且其余配置一致时，可合并进已有规则做负载均衡；echo 可合并的规则 ID
+find_mergeable_rule() {
+  local self="$1" port="$2" proto="$3" lip="$4" inif="$5" outip="$6" outif="$7"
+  local cid hits=0 hit="" cport cproto clip
+  for cid in $(list_rule_ids); do
+    [ "$cid" = "$self" ] && continue
+    load_rule "$(rule_file "$cid")" || continue
+    [ "$ENABLED" = "true" ] || continue
+    cport="$LISTEN_PORT"; cproto="$PROTOCOL"; clip="$LISTEN_IP"
+    [ "$cport" = "$port" ] && [ "$clip" = "$lip" ] || continue
+    if [ "$cproto" = "$proto" ] || [ "$cproto" = "both" ] || [ "$proto" = "both" ]; then
+      hits=$((hits + 1))
+      if [ "$cproto" = "$proto" ] && [ "$IN_IFACE" = "$inif" ] && [ "$OUT_IP" = "$outip" ] && [ "$OUT_IFACE" = "$outif" ]; then
+        hit="$cid"
+      fi
+    fi
+  done
+  if [ "$hits" -eq 1 ] && [ -n "$hit" ]; then echo "$hit"; fi
+}
+
+# 把新目标并入已有规则，成为多目标负载均衡组（原版按端口组管理的行为）
+merge_targets_into_rule() {
+  local cid="$1" new_remote="$2"
+  rules_snapshot
+  load_rule "$(rule_file "$cid")" || return 1
+  local -a old_t new_t
+  IFS=',' read -ra old_t <<< "$REMOTE"
+  IFS=',' read -ra new_t <<< "$new_remote"
+  local t add=0 merged="$REMOTE" ow="$WEIGHTS" ow_cnt=0
+  [ -n "$ow" ] && ow_cnt=$(printf '%s' "$ow" | awk -F, '{print NF}')
+  for t in "${new_t[@]}"; do
+    t="$(printf '%s' "$t" | tr -d ' ')"
+    [ -n "$t" ] || continue
+    case ",$merged," in *",$t,"*) continue ;; esac
+    merged+=",$t"
+    add=$((add + 1))
+  done
+  if [ "$add" -eq 0 ]; then
+    echo -e "${YELLOW}目标已存在于规则 [$cid]，未重复添加${NC}"
+    return 0
+  fi
+  REMOTE="$merged"
+  if [ -n "$WEIGHTS" ]; then
+    local total_old=$(( ${#old_t[@]} + add ))
+    while [ "$ow_cnt" -lt "$total_old" ]; do ow+=",1"; ow_cnt=$((ow_cnt + 1)); done
+    WEIGHTS="$ow"
+  fi
+  if [ "$BALANCE" = "off" ] || [ -z "$BALANCE" ]; then BALANCE="roundrobin"; fi
+  FAILOVER="true"
+  save_current_rule
+  if commit_or_rollback; then
+    local nc; nc=$(target_count)
+    echo -e "${GREEN}✓ 端口 $LISTEN_PORT 已在规则 [$cid]，已合并为负载均衡组（$nc 个目标，$BALANCE）${NC}"
+    return 0
+  fi
+  return 1
 }
 
 print_rule_vars() {
