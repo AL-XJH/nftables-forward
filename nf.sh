@@ -641,7 +641,7 @@ ask_targets() {
     REMOTE+="$x:$REMOTE_PORT"
   done
   local cnt="${#arr_ip[@]}"
-  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; else ask_balance "$cnt"; fi
+  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; FAILOVER="false"; else ask_balance "$cnt"; fi
   return 0
 }
 
@@ -681,8 +681,21 @@ ask_balance() {
     if [ "${#wa[@]}" -ne "$cnt" ]; then echo -e "${RED}权重个数(${#wa[@]})与目标个数($cnt)不一致${NC}"; continue; fi
     local bad=0 x
     for x in "${wa[@]}"; do [[ "$x" =~ ^[0-9]+$ ]] && [ "$x" -ge 1 ] && [ "$x" -le 16 ] || bad=1; done
-    if [ "$bad" -eq 0 ]; then WEIGHTS="$w"; return 0; fi
+    if [ "$bad" -eq 0 ]; then WEIGHTS="$w"; break; fi
     echo -e "${RED}权重需为 1-16 的整数${NC}"
+  done
+
+  # 故障转移跟着负载均衡一起问（多目标才有意义）
+  local fo_def="n"
+  [ "${FAILOVER:-false}" = "true" ] && fo_def="y"
+  while true; do
+    rd "开启故障转移(目标不可用自动摘除，回车默认${fo_def})？[y/N]: " fo
+    fo="${fo:-$fo_def}"
+    case "$fo" in
+      y|Y) FAILOVER="true"; return 0 ;;
+      n|N|'') FAILOVER="false"; return 0 ;;
+      *) echo -e "${RED}请输入 y 或 n${NC}" ;;
+    esac
   done
 }
 
@@ -1031,7 +1044,7 @@ edit_rule_menu() {
     REMOTE+="$x:$REMOTE_PORT"
   done
   local cnt="${#arr_ip[@]}"
-  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; else ask_balance "$cnt"; fi
+  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; FAILOVER="false"; else ask_balance "$cnt"; fi
 
   ask_protocol "$PROTOCOL"
 
@@ -1351,6 +1364,7 @@ failover_menu() {
     clear 2>/dev/null || true
     echo -e "${GREEN}=== 故障转移 ===${NC}"
     echo -e "每 5 秒探活（TCP 连通 / 纯 UDP 用 nc）；连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复"
+    echo -e "多目标规则在添加/编辑时的负载均衡那一步就能顺便开；这里可查看状态、单独开关或立即检查"
     echo ""
     local ids id
     ids=$(list_rule_ids)
