@@ -425,7 +425,7 @@ generate_nft_body() {
   if [ "${OFFLOAD:-false}" = "true" ] && [ "${NOFT:-0}" != "1" ] && [ -n "$ids" ]; then
     local cand="$flow_explicit"
     if [ "$need_all" -eq 1 ]; then
-      cand+="$(ls /sys/class/net 2>/dev/null | grep -vE '^(lo|ifb.*|docker.*|br-.*|veth.*|virbr.*|wg.*|tun.*|tap.*)$' || true)"$'\n'
+      cand+="$(ls /sys/class/net 2>/dev/null | grep -vE '^(lo|ifb.*)$' || true)"$'\n' 
     fi
     ft_devices=$(printf '%s' "$cand" | grep -v '^$' | sort -u | while read -r d; do [ -d "/sys/class/net/$d" ] && echo "$d"; done | tr '\n' ',' | sed 's/,$//; s/,/, /g')
     ft_count=$(printf '%s' "$ft_devices" | tr ',' '\n' | grep -c . || true)
@@ -769,7 +769,7 @@ add_rule_wizard() {
   local _h _t _ip
   _h="${REMOTE%%,*}"; _t="${_h##*:}"; _h="${_h%:*}"
   _ip=$(resolve_ipv4 "$_h" 2>/dev/null || echo "$_h")
-  if ( timeout 3 bash -c "exec 3<>/dev/tcp/$_ip/$_t" ) >/dev/null 2>&1; then
+  if ( timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$_ip" "$_t" ) >/dev/null 2>&1; then
     echo -e "${GREEN}✓ 连接测试成功！${NC}"
   else
     echo -e "${YELLOW}! 连接测试失败(出口机未启动或端口不对也能继续添加)${NC}"
@@ -1073,8 +1073,9 @@ SUCC_THRESHOLD=2
 COOLDOWN=120
 
 probe() {
+  # 参数走位置传参 + 引号，避免 host 里的特殊字符被内层 bash 二次解析
   local host="$1" port="$2"
-  ( timeout 3 bash -c "exec 3<>/dev/tcp/$host/$port" ) >/dev/null 2>&1
+  ( timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" ) >/dev/null 2>&1
 }
 
 probe_udp() {
@@ -1137,15 +1138,18 @@ for f in "$RULES_DIR"/rule-*.conf; do
     t="$(echo "$t" | tr -d ' ')"
     [ -n "$t" ] || continue
     host="${t%:*}"; port="${t##*:}"
+    case "$host" in ''|*[!A-Za-z0-9_.:-]*) continue ;; esac
+    [[ "$port" =~ ^[0-9]+$ ]] || continue
     key="${RULE_ID}|${t}"
     IFS='|' read -r status fail succ firstfail <<< "${ST[$key]:-healthy|0|0|0}"
     status="${status:-healthy}"; fail="${fail:-0}"; succ="${succ:-0}"; firstfail="${firstfail:-0}"
+    ok=0
     if [ "${PROTOCOL:-both}" = "udp" ]; then
-      probe_udp "$host" "$port"
+      probe_udp "$host" "$port" && ok=1
     else
-      probe "$host" "$port"
+      probe "$host" "$port" && ok=1
     fi
-    if [ $? -eq 0 ]; then
+    if [ "$ok" -eq 1 ]; then
       succ=$((succ + 1)); fail=0
       if [ "$status" = "failed" ] && [ "$succ" -ge "$SUCC_THRESHOLD" ]; then
         if [ $((now - firstfail)) -ge "$COOLDOWN" ]; then
