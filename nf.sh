@@ -527,7 +527,6 @@ generate_nft_body() {
   done
 
   # 组装 flowtable 设备：显式引用的网卡 + (有规则未限定网卡时) 所有非 lo 网卡
-  OFFLOAD_STATUS="off"
   if [ "${OFFLOAD:-false}" = "true" ] && [ "${NOFT:-0}" != "1" ] && [ -n "$ids" ]; then
     local cand="$flow_explicit"
     if [ "$need_all" -eq 1 ]; then
@@ -536,9 +535,9 @@ generate_nft_body() {
     ft_devices=$(printf '%s' "$cand" | grep -v '^$' | sort -u | while read -r d; do [ -d "/sys/class/net/$d" ] && echo "$d"; done | tr '\n' ',' | sed 's/,$//; s/,/, /g')
     ft_count=$(printf '%s' "$ft_devices" | tr ',' '\n' | grep -c . || true)
     if [ "$ft_count" -ge 1 ]; then
-      OFFLOAD_STATUS="on:$ft_devices"
+      :
     else
-      OFFLOAD_STATUS="skip:没有可选网卡"
+      :
       ft_devices=""
     fi
   fi
@@ -577,7 +576,6 @@ generate_nft_body() {
       if [ "$USE_LOCAL_SET6" = "true" ]; then
         printf '    set local6 {\n        type ipv6_addr;\n        elements = { %s }\n    }\n' "$(printf '%s' "$local6" | sed 's/ /, /g')"
       fi
-      local ft6_used=""
       if [ -n "$ft_devices" ]; then
         printf '    flowtable ft {\n        hook ingress priority filter;\n        devices = { %s }\n    }\n' "$ft_devices"
         local flow_adds6="" _m6
@@ -663,7 +661,7 @@ apply_nft() {
     local _fid _need_fo=0
     for _fid in $(list_rule_ids); do
       load_rule "$(rule_file "$_fid")" || continue
-      if [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ]; then _need_fo=1; break; fi
+      if [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ] && [ "$(target_count)" -gt 1 ]; then _need_fo=1; break; fi
     done
     if [ "$_need_fo" = "1" ]; then
       ensure_health_module "$quiet"
@@ -782,6 +780,11 @@ ask_targets() {
       else
         valid_ipv4 "$xc" && has4=1
         valid_ipv6 "$xc" && has6=1
+        if ! valid_ipv4 "$xc" && ! valid_ipv6 "$xc"; then
+          if ! resolve_ipv4 "$xc" >/dev/null 2>&1 && ! resolve_ipv6 "$xc" >/dev/null 2>&1; then
+            echo -e "${RED}无法解析域名: $x${NC}"; ok=0
+          fi
+        fi
         [ -n "$norm" ] && norm+=","
         norm+="$xc"
       fi
@@ -986,7 +989,7 @@ add_rule_wizard() {
   fi
   # 同端口已存在规则：协议强制和已有规则统一，不再询问，直接并入负载均衡组
   local merge_id
-  merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "both" "$LISTEN_IP")
+  merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "both" "$LISTEN_IP" "$REMOTE")
   if [ -n "$merge_id" ]; then
     echo ""
     merge_targets_into_rule "$merge_id" "$REMOTE"
@@ -1039,10 +1042,28 @@ check_port_conflict() {
   echo "$conflict"
 }
 
+# 目标列表的地址族：4 / 6 / 空（未知或混用）
+remote_family() {
+  local tok h p f4=0 f6=0
+  for tok in $(printf '%s' "$1" | tr ',' ' '); do
+    [ -n "$tok" ] || continue
+    IFS='|' read -r h p < <(split_target "$tok")
+    if valid_ipv4 "$h"; then f4=1
+    elif valid_ipv6 "$h"; then f6=1
+    elif resolve_ipv4 "$h" >/dev/null 2>&1; then f4=1
+    elif resolve_ipv6 "$h" >/dev/null 2>&1; then f6=1
+    fi
+  done
+  if [ "$f4" = "1" ] && [ "$f6" = "0" ]; then echo 4
+  elif [ "$f6" = "1" ] && [ "$f4" = "0" ]; then echo 6
+  fi
+}
+
 # 同端口冲突时找要合并进去的已有规则（按 ID 顺序第一条协议重叠的）；echo 规则 ID
 find_mergeable_rule() {
-  local self="$1" port="$2" proto="$3" lip="$4"
-  local cid cport cproto clip
+  local self="$1" port="$2" proto="$3" lip="$4" nremote="${5:-}"
+  local cid cport cproto clip cfam nfam
+  nfam=$(remote_family "$nremote")
   for cid in $(list_rule_ids); do
     [ "$cid" = "$self" ] && continue
     load_rule "$(rule_file "$cid")" || continue
@@ -1050,6 +1071,9 @@ find_mergeable_rule() {
     cport="$LISTEN_PORT"; cproto="$PROTOCOL"; clip="$LISTEN_IP"
     [ "$cport" = "$port" ] && [ "$clip" = "$lip" ] || continue
     if [ "$cproto" = "$proto" ] || [ "$cproto" = "both" ] || [ "$proto" = "both" ]; then
+      # 目标族不同的不合并（v4 与 v6 各自独立成表）
+      cfam=$(remote_family "$REMOTE")
+      if [ -n "$cfam" ] && [ -n "$nfam" ] && [ "$cfam" != "$nfam" ]; then continue; fi
       echo "$cid"
       return 0
     fi
@@ -1279,6 +1303,11 @@ edit_rule_menu() {
       else
         valid_ipv4 "$xc" && has4=1
         valid_ipv6 "$xc" && has6=1
+        if ! valid_ipv4 "$xc" && ! valid_ipv6 "$xc"; then
+          if ! resolve_ipv4 "$xc" >/dev/null 2>&1 && ! resolve_ipv6 "$xc" >/dev/null 2>&1; then
+            echo -e "${RED}无法解析域名: $x${NC}"; ok=0
+          fi
+        fi
         [ -n "$norm" ] && norm+=","
         norm+="$xc"
       fi
@@ -1396,6 +1425,7 @@ export_rules() {
   local f="$base/nf-export-$(date '+%Y%m%d-%H%M%S').tar.gz"
   [ -d "$RULES_DIR" ] || { msg_err "无规则目录"; return 1; }
   if tar czf "$f" -C "$CONF_DIR" rules 2>/dev/null; then
+    chmod 600 "$f"
     msg_ok "已导出: $f"
   else
     msg_err "导出失败: $f"
