@@ -640,8 +640,13 @@ ask_targets() {
     [ -n "$REMOTE" ] && REMOTE+=","
     REMOTE+="$x:$REMOTE_PORT"
   done
-  local cnt="${#arr_ip[@]}"
-  if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; FAILOVER="false"; else ask_balance "$cnt"; fi
+  local cnt="${#arr_ip[@]}" is_new="${1:-}"
+  if [ "$cnt" -le 1 ]; then
+    BALANCE="off"; WEIGHTS=""; FAILOVER="false"
+  else
+    if [ "$is_new" = "new" ]; then FAILOVER="true"; fi
+    ask_balance "$cnt"
+  fi
   return 0
 }
 
@@ -685,18 +690,9 @@ ask_balance() {
     echo -e "${RED}权重需为 1-16 的整数${NC}"
   done
 
-  # 故障转移跟着负载均衡一起问（多目标才有意义）
-  local fo_def="n"
-  [ "${FAILOVER:-false}" = "true" ] && fo_def="y"
-  while true; do
-    rd "开启故障转移(目标不可用自动摘除，回车默认${fo_def})？[y/N]: " fo
-    fo="${fo:-$fo_def}"
-    case "$fo" in
-      y|Y) FAILOVER="true"; return 0 ;;
-      n|N|'') FAILOVER="false"; return 0 ;;
-      *) echo -e "${RED}请输入 y 或 n${NC}" ;;
-    esac
-  done
+  # 多目标即默认开启故障转移（主菜单 5 可单独关闭）
+  [ "${FAILOVER:-false}" = "true" ] && echo -e "${GREEN}故障转移: 已开启（目标不可用自动摘除，主菜单 5 可关闭）${NC}"
+  return 0
 }
 
 
@@ -809,7 +805,7 @@ add_rule_wizard() {
   done
   echo ""
 
-  ask_targets || return 0
+  ask_targets new || return 0
   ask_protocol both
 
   # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
