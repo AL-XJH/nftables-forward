@@ -763,10 +763,26 @@ add_rule_wizard() {
   done
   echo ""
   rd "入口网卡(客户端连接网卡,回车默认全部): " IN_IFACE
-  [ -n "$IN_IFACE" ] && ! valid_iface "$IN_IFACE" && { echo -e "${RED}无效网卡名，已按全部处理${NC}"; IN_IFACE=""; }
+  IN_IFACE="$(echo "$IN_IFACE" | tr -d ' ')"
+  if [ -n "$IN_IFACE" ]; then
+    if ! valid_iface_name "$IN_IFACE"; then
+      echo -e "${RED}网卡名非法，已按全部处理${NC}"; IN_IFACE=""
+    elif ! valid_iface "$IN_IFACE"; then
+      echo -e "${YELLOW}! 本机当前没有 $IN_IFACE，仍按该网卡名写入${NC}"
+    fi
+  fi
 
   ask_targets || return 0
   ask_protocol both
+
+  echo ""
+  echo -ne "出口网卡(回车按路由，如 eth0): "
+  read -r OUT_IFACE || OUT_IFACE=""
+  OUT_IFACE="$(echo "$OUT_IFACE" | tr -d ' ')"
+  if [ -n "$OUT_IFACE" ]; then
+    valid_iface_name "$OUT_IFACE" || { echo -e "${RED}网卡名非法，已按按路由处理${NC}"; OUT_IFACE=""; }
+    [ -n "$OUT_IFACE" ] && ! valid_iface "$OUT_IFACE" && echo -e "${YELLOW}! 本机当前没有 $OUT_IFACE，仍按该网卡名写入${NC}"
+  fi
 
   # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
   local conflict _ow=""
@@ -836,8 +852,9 @@ show_rule_detail() {
 rule_line() {
   local id="$1"
   load_rule "$(rule_file "$id")" || return 0
-  local entry="${LISTEN_IP:-任意}:${LISTEN_PORT}"
+  local entry="${IN_IFACE:+$IN_IFACE }${LISTEN_IP:-任意}:${LISTEN_PORT}"
   local extra=""
+  [ -n "$OUT_IFACE" ] && extra+=" | 出口网卡 $OUT_IFACE"
   if [ "$BALANCE" != "off" ] && [ -n "$BALANCE" ]; then
     if [ "$BALANCE" = "iphash" ]; then extra+=" | 源IP哈希"; else extra+=" | 轮询"; fi
     [ -n "$WEIGHTS" ] && extra+=" 权重 $WEIGHTS"
@@ -956,7 +973,12 @@ edit_rule_menu() {
   if [ "$v" = "-" ]; then
     IN_IFACE=""
   elif [ -n "$v" ]; then
-    if valid_iface "$v"; then IN_IFACE="$v"; else echo -e "${RED}无效网卡名，保持原值${NC}"; fi
+    if valid_iface_name "$v"; then
+      IN_IFACE="$v"
+      valid_iface "$v" || echo -e "${YELLOW}! 本机当前没有 $v，仍按该网卡名写入${NC}"
+    else
+      echo -e "${RED}无效网卡名，保持原值${NC}"
+    fi
   fi
 
   echo ""
@@ -997,6 +1019,21 @@ edit_rule_menu() {
   if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; else ask_balance "$cnt"; fi
 
   ask_protocol "$PROTOCOL"
+
+  echo ""
+  echo -ne "出口网卡(回车默认${GREEN}${OUT_IFACE:-按路由}${NC},输入 - 清空): "
+  read -r v || v=""
+  v="$(echo "$v" | tr -d ' ')"
+  if [ "$v" = "-" ]; then
+    OUT_IFACE=""
+  elif [ -n "$v" ]; then
+    if valid_iface_name "$v"; then
+      OUT_IFACE="$v"
+      valid_iface "$v" || echo -e "${YELLOW}! 本机当前没有 $v，仍按该网卡名写入${NC}"
+    else
+      echo -e "${RED}无效网卡名，保持原值${NC}"
+    fi
+  fi
 
   echo ""
   echo -ne "规则名称(备注，回车保持不变${RULE_NAME:+，当前 $RULE_NAME}，输入 - 清空): "
