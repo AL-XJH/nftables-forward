@@ -1485,11 +1485,11 @@ main_menu() {
     echo -e "${GREEN}1.${NC} 添加规则"
     echo -e "${GREEN}2.${NC} 编辑规则"
     echo -e "${GREEN}3.${NC} 删除规则"
-    echo -e "${GREEN}4.${NC} 启用/禁用"
-    echo -e "${BLUE}5.${NC} 故障转移"
-    echo -e "${BLUE}6.${NC} 查看状态"
-    echo -e "${GREEN}7.${NC} 重载规则"
-    echo -e "${GREEN}8.${NC} 导入/导出"
+    echo -e "${BLUE}4.${NC} 故障转移"
+    echo -e "${BLUE}5.${NC} 查看状态"
+    echo -e "${GREEN}6.${NC} 重载规则"
+    echo -e "${GREEN}7.${NC} 导入/导出"
+    echo -e "${GREEN}8.${NC} 启用/禁用"
     echo -e "${YELLOW}0.${NC} 退出"
     echo ""
     rd "请输入选择 [0-8]: " o
@@ -1499,11 +1499,11 @@ main_menu() {
       1) add_rule_wizard ;;
       2) id=$(pick_rule noprint) && edit_rule_menu "$id" ;;
       3) id=$(pick_rule noprint) && delete_rule "$id" ;;
-      4) id=$(pick_rule noprint) && toggle_rule "$id" ;;
-      5) failover_menu ;;
-      6) show_status pause ;;
-      7) apply_nft; pause ;;
-      8) local e=""; echo -e "${GREEN}1.${NC} 导入配置    ${GREEN}2.${NC} 导出配置"; rd "请选择 [1-2]: " e; case "$e" in 1) import_rules ;; 2) export_rules ;; esac ;;
+      4) failover_menu ;;
+      5) show_status pause ;;
+      6) apply_nft; pause ;;
+      7) local e=""; echo -e "${GREEN}1.${NC} 导入配置    ${GREEN}2.${NC} 导出配置"; rd "请选择 [1-2]: " e; case "$e" in 1) import_rules ;; 2) export_rules ;; esac ;;
+      8) id=$(pick_rule noprint) && toggle_rule "$id" ;;
       0) echo -e "${BLUE}感谢使用 nf！${NC}"; exit 0 ;;
     esac
   done
