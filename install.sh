@@ -290,7 +290,8 @@ do_install() {
   need_pkgs || exit 1
   mkdir -p "$CONF_DIR" "$RULES_DIR"
   download_nf || exit 1
-  printf "OFFLOAD='true'\nAUTO_SNAT='true'\n" > "$CONF_DIR/settings.conf"
+  # 首次安装写默认内部设置；升级重装保留已有设置
+  [ -f "$CONF_DIR/settings.conf" ] || printf "OFFLOAD='true'\nAUTO_SNAT='true'\n" > "$CONF_DIR/settings.conf"
   setup_sysctl || exit 1
   setup_service || exit 1
   start_service || exit 1
