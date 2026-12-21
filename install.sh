@@ -58,6 +58,7 @@ need_pkgs() {
     command -v tar >/dev/null 2>&1 || pkgs="$pkgs tar"
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || pkgs="$pkgs curl"
     [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
+    command -v nc >/dev/null 2>&1 || pkgs="$pkgs netcat-openbsd"
     if [ -n "$pkgs" ]; then
       info "apk add$pkgs"
       run_pkg apk add --no-cache $pkgs || return 1
@@ -69,6 +70,7 @@ need_pkgs() {
     command -v tar >/dev/null 2>&1 || pkgs="$pkgs tar"
     command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
     [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
+    command -v nc >/dev/null 2>&1 || pkgs="$pkgs netcat-openbsd"
     if [ -n "$pkgs" ]; then
       info "apt-get install$pkgs"
       DEBIAN_FRONTEND=noninteractive
@@ -84,6 +86,7 @@ need_pkgs() {
     command -v tar >/dev/null 2>&1 || pkgs="$pkgs tar"
     command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
     [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
+    command -v nc >/dev/null 2>&1 || pkgs="$pkgs nmap-ncat"
     if [ -n "$pkgs" ]; then
       info "$pm install$pkgs"
       run_pkg $pm install -y -q $pkgs || return 1

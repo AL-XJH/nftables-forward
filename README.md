@@ -8,7 +8,7 @@ nftables 内核级端口转发的一键管理脚本（TUI）。纯 bash 单文�
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/install.sh | sudo sh
 ```
 
-安装脚本是 POSIX sh，全新 Alpine（没有 bash/curl）也能跑；会自己补 `nftables` / `bash` / `iproute2` / `curl` / `ca-certificates`。
+安装脚本是 POSIX sh，全新 Alpine（没有 bash/curl）也能跑；会自己补 `nftables` / `bash` / `iproute2` / `curl` / `ca-certificates` / `netcat`（Alpine 用自带的 busybox nc，Debian/RHEL 装 netcat-openbsd / nmap-ncat）。
 
 安装脚本会：缺 `nftables` 就装好（Debian/Ubuntu/CentOS/RHEL/Alpine 都支持，Alpine 上顺带装 bash 和 iproute2）→ 放主程序到 `/usr/local/bin/nf` → 开启 `ip_forward` → 注册开机加载（systemd 或 OpenRC）→ 加载空表 → 直接进入菜单。
 
