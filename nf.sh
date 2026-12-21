@@ -5,7 +5,7 @@
 # 仅做 L4 (TCP/UDP) 转发；不含加密伪装、流量统计、限速。
 set -uo pipefail
 
-SCRIPT_VERSION="v2.0.0"
+SCRIPT_VERSION="v2.1.0"
 CONF_DIR="/etc/nf"
 RULES_DIR="$CONF_DIR/rules"
 NFT_FILE="$CONF_DIR/nf.nft"
@@ -48,16 +48,40 @@ require_nft() {
 }
 
 # ─────────────────────────── 校验 ───────────────────────────
-valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
-valid_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
-  local IFS=. p; for p in $1; do [ "$p" -le 255 ] || return 1; done; return 0; }
+valid_port() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  case "$p" in 0*) return 1 ;; esac
+  [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+valid_ipv4() {
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS=. o
+  for o in $1; do
+    case "$o" in 0[0-9]*) return 1 ;; esac
+    [ "$o" -le 255 ] || return 1
+  done
+  return 0
+}
 valid_iface() { [ -d "/sys/class/net/$1" ]; }
+valid_iface_name() { [[ "$1" =~ ^[A-Za-z0-9_.@:-]+$ ]]; }
+valid_host() {
+  local h="$1"
+  [ -n "$h" ] || return 1
+  valid_ipv4 "$h" && return 0
+  [[ "$h" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?\.?$ ]]
+}
+valid_rule_id() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  local n=$((10#$1))
+  [ "$n" -ge 1 ] && [ "$n" -le 255 ]
+}
 valid_target() {
-  # host:port — host 允许域名，port 必须合法
+  # host:port — host 允许域名/IP，port 必须合法
   local t="$1" h p
   [[ "$t" == *:* ]] || return 1
   h="${t%:*}"; p="${t##*:}"
-  [ -n "$h" ] && valid_port "$p" || return 1
+  [ -n "$h" ] && valid_port "$p" && valid_host "$h"
 }
 resolve_ipv4() {
   # 输出 IPv4 地址；已是 IP 则原样返回
@@ -68,7 +92,11 @@ resolve_ipv4() {
     [ -n "$ip" ] || ip=$(getent hosts "$h" 2>/dev/null | awk '{print $1}' | head -1)
   fi
   if [ -z "$ip" ] && command -v nslookup >/dev/null 2>&1; then
-    ip=$(nslookup "$h" 2>/dev/null | awk '/^Address 1:/{print $3; exit} /^Address: /{print $2; exit}')
+    # 只取 Name: 之后的 Address 行，避免把 DNS 服务器地址当结果
+    ip=$(nslookup "$h" 2>/dev/null | awk '
+      /^Name:/ { seen=1; next }
+      seen && /^Address/ { sub(/^Address[^:]*:[ \t]*/, ""); sub(/:.*/, ""); print; exit }
+    ')
   fi
   [ -n "$ip" ] || return 1
   echo "$ip"
@@ -87,10 +115,13 @@ settings_save() {
 }
 
 ip_route_src() {
-  # 到目标 IP 的出口源地址；无路由则输出空
+  # 到目标 IP 的出口源地址；指定了出口网卡就只按该网卡查，查不到返回空（调用方回退 masquerade）
   local ip="$1" oif="${2:-}" out=""
-  if [ -n "$oif" ]; then out=$(ip route get "$ip" oif "$oif" 2>/dev/null || true); fi
-  [ -n "$out" ] || out=$(ip route get "$ip" 2>/dev/null || true)
+  if [ -n "$oif" ]; then
+    out=$(ip route get "$ip" oif "$oif" 2>/dev/null || true)
+  else
+    out=$(ip route get "$ip" 2>/dev/null || true)
+  fi
   printf '%s\n' "$out" | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
 }
 
@@ -99,13 +130,38 @@ reset_rule_vars() {
   RULE_ID=""; RULE_NAME=""; PROTOCOL="both"; LISTEN_IP=""; LISTEN_PORT=""
   IN_IFACE=""; REMOTE=""; WEIGHTS=""; BALANCE="off"; FAILOVER="false"
   OUT_IP=""; OUT_IFACE=""; ENABLED="true"; NOTE=""; CREATED_TIME=""
+  REMOTE_IP=""; REMOTE_PORT=""
+}
+
+load_rule_from_file() {
+  # 纯解析不执行：逐行读 KEY='VALUE'，只接受白名单字段；防止导入/手改的规则文件被当 shell 执行
+  local f="$1" line k v
+  [ -f "$f" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    [[ "$line" == *"="* ]] || continue
+    k="${line%%=*}"; v="${line#*=}"
+    k="$(printf '%s' "$k" | tr -d ' \t')"
+    case "$k" in
+      RULE_ID|RULE_NAME|PROTOCOL|LISTEN_IP|LISTEN_PORT|IN_IFACE|REMOTE|WEIGHTS|BALANCE|FAILOVER|OUT_IP|OUT_IFACE|ENABLED|NOTE|CREATED_TIME) ;;
+      *) continue ;;
+    esac
+    case "$v" in
+      \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf -v "$k" '%s' "$v"
+  done < "$f"
+  return 0
 }
 
 load_rule() {
   reset_rule_vars
-  [ -f "$1" ] || return 1
-  # shellcheck disable=SC1090
-  source "$1"
+  local f="$1" fn
+  [ -f "$f" ] || return 1
+  load_rule_from_file "$f" || return 1
+  # 以文件名为准（导入/手改导致 RULE_ID 与文件名不一致时，健康状态和 mark 才对得上）
+  fn="${f##*/rule-}"; fn="${fn%.conf}"
+  if valid_rule_id "$fn"; then RULE_ID="$fn"; fi
   return 0
 }
 
@@ -124,7 +180,7 @@ save_current_rule() {
   mkdir -p "$RULES_DIR"
   cat > "$f" <<EOF
 RULE_ID='$RULE_ID'
-RULE_NAME='$(printf '%s' "$RULE_NAME" | sed "s/'/'\\\\''/g")'
+RULE_NAME='$(printf '%s' "$RULE_NAME" | tr -d "'\\r\\n")'
 PROTOCOL='$PROTOCOL'
 LISTEN_IP='$LISTEN_IP'
 LISTEN_PORT='$LISTEN_PORT'
@@ -136,15 +192,17 @@ FAILOVER='$FAILOVER'
 OUT_IP='$OUT_IP'
 OUT_IFACE='$OUT_IFACE'
 ENABLED='$ENABLED'
-NOTE='$(printf '%s' "$NOTE" | sed "s/'/'\\\\''/g")'
+NOTE='$(printf '%s' "$NOTE" | tr -d "'\\r\\n")'
 CREATED_TIME='$CREATED_TIME'
 EOF
 }
 
 next_rule_id() {
-  local max=0 id
-  for id in $(list_rule_ids); do [ "$id" -gt "$max" ] && max="$id"; done
-  echo $((max + 1))
+  local id
+  for ((id = 1; id <= MAX_RULES; id++)); do
+    [ -f "$(rule_file "$id")" ] || { echo "$id"; return 0; }
+  done
+  echo $((MAX_RULES + 1))
 }
 
 # ─────────────────────────── nft 规则集生成 ───────────────────────────
@@ -188,11 +246,23 @@ build_rule_nft() {
   RENDER_PRE=""; RENDER_POST=""; RENDER_FWD=""
   [ "$ENABLED" = "true" ] || return 0
 
-  local mark="$(printf '0x%x' $((MARK_BASE + id)))"
+  # 渲染层校验（防止手改/导入后的坏数据）
+  if ! valid_rule_id "$id"; then RENDER_ERR="规则 ID 非法: $id"; return 1; fi
+  case "$PROTOCOL" in tcp|udp|both) ;; *) RENDER_ERR="协议非法: $PROTOCOL"; return 1 ;; esac
+  case "$BALANCE" in ''|off|roundrobin|iphash) ;; *) RENDER_ERR="均衡模式非法: $BALANCE"; return 1 ;; esac
+  case "$FAILOVER" in true|false) ;; *) RENDER_ERR="故障转移标记非法: $FAILOVER"; return 1 ;; esac
+  valid_port "$LISTEN_PORT" || { RENDER_ERR="端口非法: $LISTEN_PORT"; return 1; }
+  if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then RENDER_ERR="入口 IP 非法: $LISTEN_IP"; return 1; fi
+  if [ -n "$IN_IFACE" ] && ! valid_iface_name "$IN_IFACE"; then RENDER_ERR="入口网卡名非法: $IN_IFACE"; return 1; fi
+  if [ -n "$OUT_IFACE" ] && ! valid_iface_name "$OUT_IFACE"; then RENDER_ERR="出口网卡名非法: $OUT_IFACE"; return 1; fi
+  if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then RENDER_ERR="出口 IP 非法: $OUT_IP"; return 1; fi
+
+  local mark
+  mark="$(printf '0x%x' $((MARK_BASE + 10#$id)))"
   RENDER_MARK="$mark"
 
   parse_targets
-  [ "$T_COUNT" -gt 0 ] || return 0
+  [ "$T_COUNT" -gt 0 ] || { RENDER_ERR="没有目标"; return 1; }
 
   # 故障转移过滤
   local -a f_hosts=() f_ports=() f_weights=()
@@ -210,14 +280,13 @@ build_rule_nft() {
   fi
   local n="${#f_hosts[@]}"
 
-  # 目标地址需要是 IPv4（nft 不支持域名）
+  # 目标地址校验 + 解析成 IPv4（nft 不支持域名）
   local -a ips=()
   for ((i = 0; i < n; i++)); do
+    if ! valid_port "${f_ports[$i]}"; then RENDER_ERR="目标端口非法: ${f_ports[$i]}"; return 1; fi
+    if ! valid_host "${f_hosts[$i]}"; then RENDER_ERR="目标主机非法: ${f_hosts[$i]}"; return 1; fi
     local rip
-    rip=$(resolve_ipv4 "${f_hosts[$i]}") || {
-      msg_err "规则 $id: 无法解析目标 ${f_hosts[$i]} 的 IPv4 地址"
-      return 1
-    }
+    rip=$(resolve_ipv4 "${f_hosts[$i]}") || { RENDER_ERR="无法解析目标 ${f_hosts[$i]}"; return 1; }
     ips+=("$rip")
   done
 
@@ -245,7 +314,10 @@ build_rule_nft() {
     local total=0 entries="" w j k
     for ((i = 0; i < n; i++)); do
       w="${f_weights[$i]}"
-      [[ "$w" =~ ^[0-9]+$ ]] && [ "$w" -ge 1 ] || w=1
+      if ! [[ "$w" =~ ^[0-9]+$ ]] || [ "$w" -lt 1 ] || [ "$w" -gt 16 ]; then
+        RENDER_ERR="权重必须是 1-16 的整数: $w"; return 1
+      fi
+      if [ $((total + w)) -gt 64 ]; then RENDER_ERR="权重展开后超过 64 项"; return 1; fi
       for ((j = 0; j < w; j++)); do
         entries+=" $total : ${ips[$i]} . ${f_ports[$i]},"
         total=$((total + 1))
@@ -292,34 +364,44 @@ generate_nft_body() {
   local ids id
   ids=$(list_rule_ids)
   local pre="" post="" fwd="" rule_marks=""
-  local old_IFS="$IFS"
+  RENDER_WARNINGS=""
   load_health
   load_settings
 
-  # 本机 IPv4 列表 → set local4（替代每包 fib 查找）
+  # 本机 IPv4 列表（含 lo/link-local）→ set local4（替代每包 fib 查找）
   local local_ips
-  local_ips=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' | sed 's/ $//')
+  local_ips=$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' | sed 's/ $//')
   USE_LOCAL_SET="false"
-  if [ -n "$local_ips" ] && [ "$(printf '%s' "$local_ips" | wc -w)" -ge 1 ]; then USE_LOCAL_SET="true"; fi
+  if [ -n "$local_ips" ]; then USE_LOCAL_SET="true"; fi
 
   # flowtable 设备集合
   local flow_explicit="" need_all=0 ft_devices="" ft_count=0
+  local -A seen_ids=()
   for id in $ids; do
-    load_rule "$(rule_file "$id")" || continue
+    local nid=$((10#$id))
+    if [ -n "${seen_ids[$nid]:-}" ]; then
+      RENDER_WARNINGS+="规则 $id: 与规则 ${seen_ids[$nid]} 编号重复，已跳过"$'\n'
+      continue
+    fi
+    seen_ids[$nid]="$id"
+    load_rule "$(rule_file "$id")" || { RENDER_WARNINGS+="规则 $id: 文件读取失败，已跳过"$'\n'; continue; }
     [ "$ENABLED" = "true" ] || continue
-    if [ -n "$IN_IFACE" ]; then flow_explicit+="$IN_IFACE"$'\n'; fi
-    if [ -n "$OUT_IFACE" ]; then flow_explicit+="$OUT_IFACE"$'\n'; fi
+    if [ -n "$IN_IFACE" ] && valid_iface_name "$IN_IFACE"; then flow_explicit+="$IN_IFACE"$'\n'; fi
+    if [ -n "$OUT_IFACE" ] && valid_iface_name "$OUT_IFACE"; then flow_explicit+="$OUT_IFACE"$'\n'; fi
     if [ -z "$IN_IFACE" ] || [ -z "$OUT_IFACE" ]; then need_all=1; fi
-    build_rule_nft "$id" || return 1
+    RENDER_ERR=""
+    if ! build_rule_nft "$id"; then
+      RENDER_WARNINGS+="规则 $id: ${RENDER_ERR:-生成失败}，已跳过"$'\n'
+      continue
+    fi
     [ -n "$RENDER_PRE" ] && pre+="$RENDER_PRE"$'\n'
     [ -n "$RENDER_POST" ] && post+="$RENDER_POST"$'\n'
     if [ -n "$RENDER_FWD" ]; then fwd+="$RENDER_FWD"$'\n'; rule_marks+="$RENDER_MARK"$'\n'; fi
   done
-  IFS="$old_IFS"
 
   # 组装 flowtable 设备：显式引用的网卡 + (有规则未限定网卡时) 所有物理网卡
   OFFLOAD_STATUS="off"
-  if [ "${OFFLOAD:-false}" = "true" ] && [ "${FORCE_NO_OFFLOAD:-0}" != "1" ] && [ -n "$ids" ]; then
+  if [ "${OFFLOAD:-false}" = "true" ] && [ "${NOFT:-0}" != "1" ] && [ -n "$ids" ]; then
     local cand="$flow_explicit"
     if [ "$need_all" -eq 1 ]; then
       cand+="$(ls /sys/class/net 2>/dev/null | grep -vE '^(lo|ifb.*|docker.*|br-.*|veth.*|virbr.*|wg.*|tun.*|tap.*)$' || true)"$'\n'
@@ -337,7 +419,6 @@ generate_nft_body() {
   {
     printf '%s\n' "#!/usr/sbin/nft -f" \
       "# nf $SCRIPT_VERSION — 自动生成，请勿手改（改 /etc/nf/rules/ 后执行 nf render）" \
-      "# generated: $(date '+%Y-%m-%d %H:%M:%S')" \
       "table ip $TABLE" \
       "delete table ip $TABLE" \
       "table ip $TABLE {"
@@ -368,49 +449,75 @@ apply_nft() {
   local quiet="${1:-}"
   require_nft
   mkdir -p "$CONF_DIR"
-  local tmp="$NFT_FILE.new"
-  if ! generate_nft_body > "$tmp"; then
-    rm -f "$tmp"
-    [ -z "$quiet" ] && msg_err "生成规则失败"
-    return 1
-  fi
-  # 语法检查
-  local err
-  if ! err=$(nft -c -f "$tmp" 2>&1); then
-    # 内核没编入 flowtable 表达式时自动回退一次
-    if grep -q 'flowtable' "$tmp" && [ "${FORCE_NO_OFFLOAD:-0}" != "1" ]; then
-      FORCE_NO_OFFLOAD=1
-      [ -z "$quiet" ] && msg_warn "内核不支持 flowtable，本次回退为不启用卸载（已关掉该选项）"
-      generate_nft_body > "$tmp" || { rm -f "$tmp"; return 1; }
-      if ! err=$(nft -c -f "$tmp" 2>&1); then
-        [ -z "$quiet" ] && { msg_err "nft 语法检查失败，未应用："; echo "$err" >&2; }
-        rm -f "$tmp"
-        return 1
-      fi
-      OFFLOAD="false"; settings_save
-    else
-      [ -z "$quiet" ] && { msg_err "nft 语法检查失败，未应用："; echo "$err" >&2; }
-      rm -f "$tmp"
-      return 1
+  # 并发锁（手动 render / 健康检查 / 菜单可能撞在一起）
+  local lockfile=/run/nf-apply.lock
+  local have_lock=0
+  if command -v flock >/dev/null 2>&1; then
+    # 先确认锁文件可写（不要把 exec 的 2>/dev/null 挂到整个 shell 上，会把后续报错吞掉）
+    if { true >>"$lockfile"; } 2>/dev/null; then
+      exec 9>"$lockfile"
+      if flock -w 20 9 2>/dev/null; then have_lock=1; fi
     fi
   fi
-  if ! err=$(nft -f "$tmp" 2>&1); then
-    [ -z "$quiet" ] && { msg_err "nft 加载失败，内核状态保持原样："; echo "$err" >&2; }
-    rm -f "$tmp"
-    return 1
+
+  local tmp rc=0 noft_try=0
+  tmp=$(mktemp "${NFT_FILE}.XXXXXX" 2>/dev/null) || { tmp="${NFT_FILE}.$$.tmp"; }
+
+  NOFT="${NOFT_INHERIT:-0}"
+  if ! generate_nft_body > "$tmp"; then
+    [ -z "$quiet" ] && msg_err "生成规则失败"
+    rm -f "$tmp"; rc=1
   fi
-  mv -f "$tmp" "$NFT_FILE"
-  [ -z "$quiet" ] && msg_ok "nft 规则已加载（表 ip $TABLE）"
-  # 有规则启用了故障转移就自动装好健康检查模块
-  local _fid _need_fo=0
-  for _fid in $(list_rule_ids); do
-    load_rule "$(rule_file "$_fid")" || continue
-    if [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ]; then _need_fo=1; break; fi
-  done
-  if [ "$_need_fo" = "1" ]; then
-    ensure_health_module
+
+  if [ "$rc" -eq 0 ]; then
+    local err
+    if ! err=$(nft -c -f "$tmp" 2>&1); then
+      # 只有错误确实是 flowtable 表达式不被支持时才回退重试，且不写死设置、不粘住
+      if [ "$NOFT" != "1" ] && grep -q 'flowtable' "$tmp" && printf '%s' "$err" | grep -qiE 'flowtable|No such file|Operation not supported|not supported'; then
+        NOFT=1
+        [ -z "$quiet" ] && msg_warn "内核不支持 flowtable，本次自动回退（下次仍会尝试）"
+        generate_nft_body > "$tmp" 2>/dev/null
+        if ! err=$(nft -c -f "$tmp" 2>&1); then
+          [ -z "$quiet" ] && { msg_err "nft 语法检查失败，未应用："; echo "$err" >&2; }
+          rm -f "$tmp"; rc=1
+        fi
+      else
+        [ -z "$quiet" ] && { msg_err "nft 语法检查失败，未应用："; echo "$err" >&2; }
+        rm -f "$tmp"; rc=1
+      fi
+    fi
   fi
-  return 0
+
+  if [ "$rc" -eq 0 ]; then
+    local err
+    if ! err=$(nft -f "$tmp" 2>&1); then
+      [ -z "$quiet" ] && { msg_err "nft 加载失败，内核状态保持原样："; echo "$err" >&2; }
+      rm -f "$tmp"; rc=1
+    fi
+  fi
+  NOFT="${NOFT_INHERIT:-0}"
+
+  if [ "$rc" -eq 0 ]; then
+    mv -f "$tmp" "$NFT_FILE"
+    if [ -z "$quiet" ]; then
+      if [ -n "${RENDER_WARNINGS:-}" ]; then
+        printf '%s\n' "$RENDER_WARNINGS" | while IFS= read -r _w; do [ -n "$_w" ] && msg_warn "$_w"; done
+      fi
+      msg_ok "nft 规则已加载（表 ip $TABLE）"
+    fi
+    # 有规则启用了故障转移就刷新健康检查模块（升级也同步）
+    local _fid _need_fo=0
+    for _fid in $(list_rule_ids); do
+      load_rule "$(rule_file "$_fid")" || continue
+      if [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ]; then _need_fo=1; break; fi
+    done
+    if [ "$_need_fo" = "1" ]; then
+      ensure_health_module
+    fi
+  fi
+
+  [ "$have_lock" = "1" ] && { flock -u 9 2>/dev/null || true; exec 9>&- 2>/dev/null || true; }
+  return $rc
 }
 
 table_exists() { nft list table ip "$TABLE" >/dev/null 2>&1; }
@@ -495,11 +602,18 @@ ask_balance() {
       *) echo -e "${RED}无效选择，请输入 1-2${NC}" ;;
     esac
   done
+  local def_w=""
+  if [ -n "${WEIGHTS:-}" ]; then
+    IFS=',' read -ra _dw <<< "$WEIGHTS"
+    [ "${#_dw[@]}" -eq "$cnt" ] && def_w="$WEIGHTS"
+  fi
   while true; do
-    rd "权重(逗号分隔，个数=$cnt，回车默认全 1): " w
+    rd "权重(逗号分隔，个数=$cnt，回车默认${def_w:-全 1}): " w
     if [ -z "$w" ]; then
-      w=""
-      for ((k = 0; k < cnt; k++)); do [ $k -eq 0 ] && w="1" || w+=",1"; done
+      w="$def_w"
+      if [ -z "$w" ]; then
+        for ((k = 0; k < cnt; k++)); do [ $k -eq 0 ] && w="1" || w+=",1"; done
+      fi
     fi
     w="$(echo "$w" | tr -d ' ')"
     IFS=',' read -ra wa <<< "$w"
@@ -511,6 +625,65 @@ ask_balance() {
   done
 }
 
+
+rules_snapshot() {
+  SNAP_DIR=$(mktemp -d /tmp/nf-snap.XXXXXX) || return 1
+  if [ -d "$RULES_DIR" ]; then cp -a "$RULES_DIR/." "$SNAP_DIR/" 2>/dev/null || true; fi
+  return 0
+}
+rules_restore() {
+  rm -f "$RULES_DIR"/rule-*.conf 2>/dev/null
+  [ -n "${SNAP_DIR:-}" ] && [ -d "$SNAP_DIR" ] && cp -a "$SNAP_DIR/." "$RULES_DIR/" 2>/dev/null
+  return 0
+}
+commit_or_rollback() {
+  if apply_nft; then
+    [ -n "${SNAP_DIR:-}" ] && rm -rf "$SNAP_DIR"
+    SNAP_DIR=""
+    return 0
+  fi
+  msg_err "nft 加载失败，回滚配置改动"
+  rules_restore
+  apply_nft --quiet || true
+  [ -n "${SNAP_DIR:-}" ] && rm -rf "$SNAP_DIR"
+  SNAP_DIR=""
+  return 1
+}
+
+validate_rule_file() {
+  # 校验一个规则文件（按白名单解析后逐字段检查）；echo 错误原因，返回非0表示非法
+  local f="$1" fn err=""
+  fn="${f##*/rule-}"; fn="${fn%.conf}"
+  if ! valid_rule_id "$fn"; then echo "文件名 ID 非法: rule-$fn.conf"; return 1; fi
+  (
+    reset_rule_vars
+    load_rule_from_file "$f" || exit 1
+    case "$PROTOCOL" in tcp|udp|both) ;; *) echo "协议非法: $PROTOCOL"; exit 1 ;; esac
+    case "${BALANCE:-off}" in off|roundrobin|iphash|'') ;; *) echo "均衡模式非法: $BALANCE"; exit 1 ;; esac
+    case "${FAILOVER:-false}" in true|false) ;; *) echo "故障转移标记非法: $FAILOVER"; exit 1 ;; esac
+    valid_port "$LISTEN_PORT" || { echo "端口非法: $LISTEN_PORT"; exit 1; }
+    if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then echo "入口 IP 非法"; exit 1; fi
+    if [ -n "$IN_IFACE" ] && ! valid_iface_name "$IN_IFACE"; then echo "入口网卡名非法"; exit 1; fi
+    if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then echo "出口 IP 非法"; exit 1; fi
+    if [ -n "$OUT_IFACE" ] && ! valid_iface_name "$OUT_IFACE"; then echo "出口网卡名非法"; exit 1; fi
+    [ -n "$REMOTE" ] || { echo "目标为空"; exit 1; }
+    IFS=',' read -ra _ts <<< "$REMOTE"
+    for _t in "${_ts[@]}"; do
+      _t="$(printf '%s' "$_t" | tr -d ' ')"
+      [ -n "$_t" ] || { echo "目标列表有空项"; exit 1; }
+      valid_target "$_t" || { echo "目标非法: $_t"; exit 1; }
+    done
+    if [ -n "$WEIGHTS" ]; then
+      IFS=',' read -ra _ws <<< "$WEIGHTS"
+      for _w in "${_ws[@]}"; do
+        _w="$(printf '%s' "$_w" | tr -d ' ')"
+        [[ "$_w" =~ ^[1-9][0-9]*$ ]] && [ "$_w" -le 16 ] || { echo "权重非法: $_w"; exit 1; }
+      done
+    fi
+    exit 0
+  )
+}
+
 add_rule_wizard() {
   reset_rule_vars
   RULE_ID=$(next_rule_id)
@@ -519,7 +692,7 @@ add_rule_wizard() {
 
   echo -e "${YELLOW}=== 添加新转发配置 ===${NC}"
   echo ""
-  echo -e "${BLUE}多端口使用,逗号分隔(回车随机端口)${NC}"
+  echo -e "${BLUE}回车使用随机端口${NC}"
   local p
   while true; do
     rd "请输入本地监听端口 (客户端连接的端口): " p
@@ -533,6 +706,17 @@ add_rule_wizard() {
 
   ask_targets || return 0
   ask_protocol both
+
+  # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
+  local conflict
+  conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
+  if [ -n "$conflict" ]; then
+    echo ""
+    echo -e "${RED}端口冲突: $conflict 已占用该端口${NC}"
+    rd "仍然要添加（覆盖成同端口多规则）？[y/N]: " _ow
+    [[ "$_ow" =~ ^[Yy]$ ]] || { echo "已返回"; return 0; }
+  fi
+
   echo ""
   echo -e "${YELLOW}正在测试与出口服务器的连通性...${NC}"
   local _h _t _ip
@@ -548,11 +732,10 @@ add_rule_wizard() {
   rd "规则名称(备注，回车跳过): " n
   RULE_NAME="$n"
 
+  rules_snapshot
   save_current_rule
-  if apply_nft; then
+  if commit_or_rollback; then
     echo -e "${GREEN}✓ 配置已保存并生效${NC}"
-  else
-    echo -e "${RED}✗ 配置已保存，但 nft 加载失败（见上方报错）${NC}"
   fi
   sleep 1
 }
@@ -626,8 +809,9 @@ pick_rule() {
 toggle_rule() {
   load_rule "$(rule_file "$1")" || { msg_err "规则不存在"; return 1; }
   [ "$ENABLED" = "true" ] && ENABLED="false" || ENABLED="true"
+  rules_snapshot
   save_current_rule
-  apply_nft
+  commit_or_rollback
   pause
 }
 
@@ -638,12 +822,14 @@ delete_rule() {
   echo "将删除规则 [$id] ${RULE_NAME:-未命名} ${PROTOCOL} ${LISTEN_PORT} → ${REMOTE}"
   rd "确认？[y/N]: " a
   [[ "$a" =~ ^[Yy]$ ]] || return 0
+  rules_snapshot
   rm -f "$(rule_file "$id")"
-  apply_nft
-  # 清理健康状态中该规则条目
-  if [ -f "$HEALTH_FILE" ]; then
-    grep -v "^${id}|" "$HEALTH_FILE" > "$HEALTH_FILE.tmp" || true
-    mv -f "$HEALTH_FILE.tmp" "$HEALTH_FILE"
+  if commit_or_rollback; then
+    # 清理健康状态中该规则条目
+    if [ -f "$HEALTH_FILE" ]; then
+      grep -v "^${id}|" "$HEALTH_FILE" > "$HEALTH_FILE.tmp" || true
+      mv -f "$HEALTH_FILE.tmp" "$HEALTH_FILE"
+    fi
   fi
   pause
 }
@@ -665,11 +851,13 @@ edit_rule_menu() {
     echo -e "${RED}无效端口号${NC}"
   done
 
-  # 入口网卡
-  echo -ne "入口网卡(客户端连接网卡,回车默认${GREEN}${IN_IFACE:-全部}${NC}): "
+  # 入口网卡（输入 - 清空为全部）
+  echo -ne "入口网卡(客户端连接网卡,回车默认${GREEN}${IN_IFACE:-全部}${NC},输入 - 清空): "
   read -r v || v=""
   v="$(echo "$v" | tr -d ' ')"
-  if [ -n "$v" ]; then
+  if [ "$v" = "-" ]; then
+    IN_IFACE=""
+  elif [ -n "$v" ]; then
     if valid_iface "$v"; then IN_IFACE="$v"; else echo -e "${RED}无效网卡名，保持原值${NC}"; fi
   fi
 
@@ -713,15 +901,22 @@ edit_rule_menu() {
   ask_protocol "$PROTOCOL"
 
   echo ""
-  echo -ne "规则名称(备注，回车跳过${RULE_NAME:+，当前 $RULE_NAME}): "
+  echo -ne "规则名称(备注，回车保持不变${RULE_NAME:+，当前 $RULE_NAME}，输入 - 清空): "
   read -r v || v=""
-  [ -n "$v" ] && RULE_NAME="$v"
+  if [ "$v" = "-" ]; then RULE_NAME=""; elif [ -n "$v" ]; then RULE_NAME="$v"; fi
 
+  local conflict
+  conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
+  if [ -n "$conflict" ]; then
+    echo -e "${RED}端口冲突: $conflict 已占用该端口${NC}"
+    rd "仍然保存（同端口多规则）？[y/N]: " _ow
+    [[ "$_ow" =~ ^[Yy]$ ]] || { echo "已取消"; return 0; }
+  fi
+
+  rules_snapshot
   save_current_rule
-  if apply_nft; then
+  if commit_or_rollback; then
     echo -e "${GREEN}✓ 配置已更新${NC}"
-  else
-    echo -e "${RED}✗ 配置已保存，但 nft 加载失败（见上方报错）${NC}"
   fi
   sleep 1
 }
@@ -765,14 +960,31 @@ import_rules() {
   local tmpd; tmpd=$(mktemp -d)
   tar xzf "$p" -C "$tmpd" 2>/dev/null || { msg_err "解压失败"; rm -rf "$tmpd"; return 1; }
   [ -d "$tmpd/rules" ] || { msg_err "压缩包缺少 rules/ 目录"; rm -rf "$tmpd"; return 1; }
+  # 校验每个规则文件（白名单解析 + 字段校验），有非法就整体拒绝
+  local f n=0 bad=0 err
+  for f in "$tmpd"/rules/rule-*.conf; do
+    [ -f "$f" ] || continue
+    n=$((n + 1))
+    if ! err=$(validate_rule_file "$f"); then
+      msg_err "$(basename "$f"): ${err:-校验失败}"
+      bad=$((bad + 1))
+    fi
+  done
+  if [ "$n" -eq 0 ]; then msg_err "压缩包里没有规则文件"; rm -rf "$tmpd"; return 1; fi
+  if [ "$bad" -gt 0 ]; then msg_err "有 $bad 个规则文件不合法，已取消导入（现有规则未动）"; rm -rf "$tmpd"; return 1; fi
+  echo "校验通过: $n 个规则文件"
   rd "导入将覆盖 $RULES_DIR 现有规则，确认？[y/N]: " a
   [[ "$a" =~ ^[Yy]$ ]] || { rm -rf "$tmpd"; return 0; }
+  rules_snapshot
   mkdir -p "$RULES_DIR"
   rm -f "$RULES_DIR"/rule-*.conf
   cp -f "$tmpd"/rules/rule-*.conf "$RULES_DIR"/ 2>/dev/null || true
   rm -rf "$tmpd"
-  apply_nft
-  msg_ok "导入完成，规则数: $(list_rule_ids | wc -l)"
+  if commit_or_rollback; then
+    msg_ok "导入完成，规则数: $(list_rule_ids | wc -l)"
+  else
+    msg_err "导入失败，已恢复原配置"
+  fi
   pause
 }
 
@@ -792,22 +1004,45 @@ COOLDOWN=120
 
 probe() {
   local host="$1" port="$2"
-  timeout 3 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+  ( timeout 3 bash -c "exec 3<>/dev/tcp/$host/$port" ) >/dev/null 2>&1
 }
 
 probe_udp() {
   # 纯 UDP 规则没有 TCP 握手，只能 nc -zu 粗测；没有 nc 时视为正常，不误摘除
   local host="$1" port="$2"
   command -v nc >/dev/null 2>&1 || return 0
-  timeout 3 nc -zu "$host" "$port" >/dev/null 2>&1
+  ( timeout 3 nc -zu "$host" "$port" ) >/dev/null 2>&1
 }
 
-load_rule() {
-  RULE_ID=""; ENABLED="true"; FAILOVER="false"; REMOTE=""; PROTOCOL="both"
-  [ -f "$1" ] && source "$1"
+load_rule_from_file() {
+  # 纯解析不执行（白名单字段）
+  local f="$1" line k v
+  [ -f "$f" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    [[ "$line" == *"="* ]] || continue
+    k="${line%%=*}"; v="${line#*=}"
+    k="$(printf '%s' "$k" | tr -d ' \t')"
+    case "$k" in
+      ENABLED|FAILOVER|REMOTE|PROTOCOL) ;;
+      *) continue ;;
+    esac
+    case "$v" in
+      \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf -v "$k" '%s' "$v"
+  done < "$f"
+  return 0
 }
 
 # 读取既有状态: key=id|target  value=status|fail|succ|first_fail
+if command -v flock >/dev/null 2>&1; then
+  if { true >>"/run/nf-health.lock"; } 2>/dev/null; then
+    exec 8>"/run/nf-health.lock"
+    flock -w 10 8 2>/dev/null || true
+  fi
+fi
+
 declare -A ST
 if [ -f "$HEALTH_FILE" ]; then
   while IFS='|' read -r id target status fail succ firstfail; do
@@ -822,8 +1057,10 @@ changed=0
 
 for f in "$RULES_DIR"/rule-*.conf; do
   [ -f "$f" ] || continue
-  load_rule "$f"
+  ENABLED="true"; FAILOVER="false"; REMOTE=""; PROTOCOL="both"
+  load_rule_from_file "$f" || continue
   [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ] || continue
+  RULE_ID="$(basename "$f" .conf)"; RULE_ID="${RULE_ID#rule-}"
   IFS=',' read -ra targets <<< "$REMOTE"
   for t in "${targets[@]}"; do
     t="$(echo "$t" | tr -d ' ')"
@@ -848,6 +1085,8 @@ for f in "$RULES_DIR"/rule-*.conf; do
       fail=$((fail + 1)); succ=0
       if [ "$status" = "healthy" ] && [ "$fail" -ge "$FAIL_THRESHOLD" ]; then
         status="failed"; firstfail="$now"
+      elif [ "$status" = "failed" ]; then
+        firstfail="$now"
       fi
     fi
     new="${status}|${fail}|${succ}|${firstfail}"
@@ -913,8 +1152,7 @@ EOF
 #!/sbin/openrc-run
 description="nf health check (every 5s)"
 command="/usr/local/bin/nf-health-loop.sh"
-command_background="yes"
-pidfile="/run/nf-health.pid"
+supervisor="supervise-daemon"
 depend() { need net; after firewall; }
 EOF
       chmod +x /etc/init.d/nf-health
@@ -1079,6 +1317,18 @@ cmd_render() {
   apply_nft $quiet
 }
 
+cmd_refresh() {
+  # 定时刷新：重建规则文本，只有内容变化（域名解析结果、本机 IP、健康状态）才重载
+  require_nft
+  [ -d "$RULES_DIR" ] || return 0
+  local tmp
+  tmp=$(mktemp "${NFT_FILE}.chk.XXXXXX" 2>/dev/null) || tmp="${NFT_FILE}.chk.$$"
+  if ! generate_nft_body > "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
+  if [ -f "$NFT_FILE" ] && cmp -s "$tmp" "$NFT_FILE"; then rm -f "$tmp"; return 0; fi
+  rm -f "$tmp"
+  apply_nft --quiet
+}
+
 cmd_boot() {
   # 开机用：域名可能还没解析出来、网卡 IPv4 可能还没到位，失败重试几次
   local i
@@ -1105,10 +1355,11 @@ main() {
     menu) main_menu ;;
     render) shift || true; cmd_render "$@" ;;
     boot) shift || true; cmd_boot "$@" ;;
+    refresh) cmd_refresh ;;
     list) cmd_list ;;
     status) show_status ;;
     version) echo "nf $SCRIPT_VERSION" ;;
-    *) echo "用法: nf [menu|render [--quiet]|boot|list|status|version]" ;;
+    *) echo "用法: nf [menu|render [--quiet]|boot|refresh|list|status|version]" ;;
   esac
 }
 

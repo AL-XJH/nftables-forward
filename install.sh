@@ -10,6 +10,7 @@ CONF_DIR="/etc/nf"
 RULES_DIR="/etc/nf/rules"
 HEALTH_SCRIPT="/usr/local/bin/nf-health.sh"
 HEALTH_LOOP="/usr/local/bin/nf-health-loop.sh"
+REFRESH_LOOP="/usr/local/bin/nf-refresh-loop.sh"
 TABLE="nf"
 
 R=''; G=''; Y=''; B=''; NC=''
@@ -63,9 +64,11 @@ need_pkgs() {
     fi
   elif command -v apt-get >/dev/null 2>&1; then
     command -v nft >/dev/null 2>&1 || pkgs="$pkgs nftables"
+    command -v bash >/dev/null 2>&1 || pkgs="$pkgs bash"
     command -v ip >/dev/null 2>&1 || pkgs="$pkgs iproute2"
     command -v tar >/dev/null 2>&1 || pkgs="$pkgs tar"
-    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || pkgs="$pkgs curl ca-certificates"
+    command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
+    [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
     if [ -n "$pkgs" ]; then
       info "apt-get install$pkgs"
       DEBIAN_FRONTEND=noninteractive
@@ -76,9 +79,11 @@ need_pkgs() {
   elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     pm="dnf"; command -v dnf >/dev/null 2>&1 || pm="yum"
     command -v nft >/dev/null 2>&1 || pkgs="$pkgs nftables"
+    command -v bash >/dev/null 2>&1 || pkgs="$pkgs bash"
     command -v ip >/dev/null 2>&1 || pkgs="$pkgs iproute2"
     command -v tar >/dev/null 2>&1 || pkgs="$pkgs tar"
-    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || pkgs="$pkgs curl ca-certificates"
+    command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
+    [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
     if [ -n "$pkgs" ]; then
       info "$pm install$pkgs"
       run_pkg $pm install -y -q $pkgs || return 1
@@ -88,7 +93,7 @@ need_pkgs() {
     return 1
   fi
   command -v nft >/dev/null 2>&1 || { err "nftables 安装失败"; return 1; }
-  command -v bash >/dev/null 2>&1 || warn "未找到 bash，nf 需要 bash 运行"
+  command -v bash >/dev/null 2>&1 || { err "未找到 bash，nf 需要 bash 运行（请先安装 bash）"; return 1; }
   ok "nft: $(nft --version 2>/dev/null | head -1)"
   return 0
 }
@@ -126,9 +131,17 @@ download_nf() {
 
 setup_sysctl() {
   f="/etc/sysctl.d/99-nf.conf"
-  mkdir -p /etc/sysctl.d
+  mkdir -p /etc/sysctl.d /var/lib/nf
   echo "net.ipv4.ip_forward = 1" > "$f"
   if [ -f /etc/sysctl.conf ]; then
+    # 记下原状态，卸载时还原
+    if [ ! -f /var/lib/nf/sysctl.state ]; then
+      if grep -q '^[[:space:]]*net\.ipv4\.ip_forward' /etc/sysctl.conf; then
+        grep '^[[:space:]]*net\.ipv4\.ip_forward' /etc/sysctl.conf | head -1 > /var/lib/nf/sysctl.state
+      else
+        echo "#nf-added" > /var/lib/nf/sysctl.state
+      fi
+    fi
     if grep -q '^[[:space:]]*net\.ipv4\.ip_forward' /etc/sysctl.conf; then
       sed -i 's/^[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=.*/net.ipv4.ip_forward = 1/' /etc/sysctl.conf
     else
@@ -164,7 +177,25 @@ setup_service() {
       echo "}"
     } > /etc/init.d/nf
     chmod +x /etc/init.d/nf
-    rc-update add nf default >/dev/null 2>&1 && ok "开机自启: nf (OpenRC)"
+    rc-update add nf default >/dev/null 2>&1 && ok "开机自启: nf (OpenRC)" || { err "rc-update 注册 nf 失败"; return 1; }
+    # 定时刷新（域名/本机 IP 变化后自动重载）
+    cat > "$REFRESH_LOOP" <<'EOF'
+#!/bin/sh
+while :; do
+  sleep 60
+  /usr/local/bin/nf refresh >/dev/null 2>&1
+done
+EOF
+    chmod +x "$REFRESH_LOOP"
+    cat > /etc/init.d/nf-refresh <<'EOF'
+#!/sbin/openrc-run
+description="nf periodic refresh (60s)"
+command="/usr/local/bin/nf-refresh-loop.sh"
+supervisor="supervise-daemon"
+depend() { need net; }
+EOF
+    chmod +x /etc/init.d/nf-refresh
+    rc-update add nf-refresh default >/dev/null 2>&1 || warn "rc-update 注册 nf-refresh 失败"
     return 0
   fi
   if [ "$INIT_SYSTEM" != "systemd" ]; then
@@ -186,8 +217,30 @@ ExecStop=-$NFT_BIN delete table ip $TABLE
 [Install]
 WantedBy=multi-user.target
 EOF
+  cat > /etc/systemd/system/nf-refresh.service <<EOF
+[Unit]
+Description=nf periodic refresh
+
+[Service]
+Type=oneshot
+ExecStart=$BIN refresh
+EOF
+  cat > /etc/systemd/system/nf-refresh.timer <<EOF
+[Unit]
+Description=nf periodic refresh timer
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=nf-refresh.service
+
+[Install]
+WantedBy=timers.target
+EOF
   systemctl daemon-reload 2>/dev/null || true
-  systemctl enable nf.service >/dev/null 2>&1 && ok "开机自启: nf.service"
+  systemctl enable nf.service >/dev/null 2>&1 && ok "开机自启: nf.service" || { err "systemctl enable nf.service 失败"; return 1; }
+  systemctl enable --now nf-refresh.timer >/dev/null 2>&1 && ok "定时刷新: nf-refresh.timer（60 秒）" || warn "nf-refresh.timer 启用失败"
   return 0
 }
 
@@ -197,13 +250,15 @@ start_service() {
     if systemctl start nf.service >/dev/null 2>&1; then
       ok "nf.service 已启动"
     else
-      warn "nf.service 启动失败，可手动运行 nf render 查看报错"
+      err "nf.service 启动失败，可手动运行 nf render 查看报错"
+      return 1
     fi
   elif [ "$INIT_SYSTEM" = "openrc" ]; then
     if rc-service nf start >/dev/null 2>&1; then
       ok "nf 服务已启动"
     else
-      warn "nf 服务启动失败，可手动运行 nf render 查看报错"
+      err "nf 服务启动失败，可手动运行 nf render 查看报错"
+      return 1
     fi
   else
     "$BIN" render || { err "初始规则加载失败"; return 1; }
@@ -219,8 +274,8 @@ do_install() {
   download_nf || exit 1
   [ -f "$CONF_DIR/settings.conf" ] || printf "OFFLOAD='true'\nAUTO_SNAT='true'\n" > "$CONF_DIR/settings.conf"
   setup_sysctl || exit 1
-  setup_service
-  start_service
+  setup_service || exit 1
+  start_service || exit 1
   echo ""
   ok "安装完成"
   echo ""
@@ -257,12 +312,26 @@ do_uninstall() {
     rc-update del nf-health default >/dev/null 2>&1 || true
     rc-update del nf default >/dev/null 2>&1 || true
   fi
-  rm -f /etc/init.d/nf /etc/init.d/nf-health "$HEALTH_LOOP"
+  if command -v rc-service >/dev/null 2>&1; then rc-service nf-refresh stop >/dev/null 2>&1 || true; fi
+  if command -v rc-update >/dev/null 2>&1; then rc-update del nf-refresh default >/dev/null 2>&1 || true; fi
+  systemctl disable --now nf-refresh.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/nf-refresh.service /etc/systemd/system/nf-refresh.timer
+  rm -f /etc/init.d/nf /etc/init.d/nf-health /etc/init.d/nf-refresh "$HEALTH_LOOP" "$REFRESH_LOOP"
   "$NFT_BIN" delete table ip "$TABLE" >/dev/null 2>&1 || true
   rm -rf "$CONF_DIR" "$BIN" "$HEALTH_SCRIPT" /etc/sysctl.d/99-nf.conf
   if [ -f /etc/sysctl.conf ]; then
-    sed -i '/^[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=[[:space:]]*1[[:space:]]*$/d' /etc/sysctl.conf
+    if [ -f /var/lib/nf/sysctl.state ]; then
+      st=$(cat /var/lib/nf/sysctl.state)
+      sed -i '/^[[:space:]]*net\.ipv4\.ip_forward/d' /etc/sysctl.conf
+      case "$st" in
+        "#nf-added") ;;
+        net.ipv4.ip_forward*) echo "$st" >> /etc/sysctl.conf ;;
+      esac
+    else
+      sed -i '/^[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=[[:space:]]*1[[:space:]]*$/d' /etc/sysctl.conf
+    fi
   fi
+  rm -rf /var/lib/nf
   ok "已卸载（ip_forward 当前值 $(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo ?)，如需关闭请 sysctl -w net.ipv4.ip_forward=0）"
 }
 

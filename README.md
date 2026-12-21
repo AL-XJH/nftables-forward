@@ -32,9 +32,17 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/instal
 - 入口 IP（不填=本机任意 IP）、入口网卡可选
 - 多目标 + 负载均衡：出口 IP 用逗号分隔多个，添加时问均衡方式（轮询 / 源 IP 哈希）和权重
 - 出口 IP（不填自动解析出口源地址写 `snat to`；解析不到时用 masquerade）、出口网卡可选
-- 故障转移：主菜单独立项，按规则开关；连续 2 次 TCP 探测失败摘除目标，连续 2 次成功且冷却 120 秒恢复；systemd 下用 timer，Alpine/OpenRC 下用后台循环服务，每 5 秒探测，状态变化时原子重载，不断已有连接
-- 规则备注、启用/禁用、一键导出/导入配置
+- 故障转移：主菜单独立项，按规则开关；每 5 秒探测（TCP 规则 TCP 连通、纯 UDP 规则 `nc -zu`），连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复；状态变化时原子重载，不断已有连接
+- 定时刷新（`nf-refresh.timer` / OpenRC 循环服务，60 秒）：目标域名解析结果、本机 IP 集合、出口源 IP 都是渲染时写死的快照，刷新检测到内容变化才重载，所以 DDNS 换 IP / 本机换 IP 不用手动干预
+- 规则名称(备注)、启用/禁用、一键导出/导入配置（导入先校验再覆盖，失败自动回滚）
+- 规则文件是纯 `KEY='值'` 数据，脚本按白名单字段解析、不执行，导入/手改的规则文件不会被当 shell 跑
 - 自动加速：flowtable 快路径（只对本工具标记的流生效；内核没有该表达式时自动回退）、本机 IP 集合匹配入口（`ip daddr @local4`）
+
+## 注意
+
+- 出口网卡（`OUT_IFACE`）只是 postrouting 的 `oifname` 匹配条件，不强制路由走那张网卡；多出口要生效需自己配策略路由
+- 入口 IP 集合只收本机地址的渲染快照（含 lo），换 IP 后等 60 秒刷新或手动 `nf refresh`
+- 同端口多规则会提示冲突，需显式确认才继续
 
 ## 不做
 
@@ -73,6 +81,8 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/instal
 ```bash
 nf                      进入 TUI
 nf render [--quiet]     从 /etc/nf/rules 重新生成并加载
+nf boot                 开机用：渲染失败自动重试 10 次（等 DNS / 网卡就绪）
+nf refresh              内容有变化才重载（定时刷新用，保持域名/本机 IP 最新）
 nf list                 列出规则
 nf status               当前 nft 表
 nf version              版本
