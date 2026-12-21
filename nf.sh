@@ -984,21 +984,17 @@ add_rule_wizard() {
     if [ -n "$LISTEN_IP" ] && valid_ipv4 "$LISTEN_IP"; then echo -e "${YELLOW}! 入口 IP 是 IPv4 但目标是 IPv6，已清空入口 IP${NC}"; LISTEN_IP=""; fi
     if [ -n "$OUT_IP" ] && valid_ipv4 "$OUT_IP"; then echo -e "${YELLOW}! 出口 IP 是 IPv4 但目标是 IPv6，已清空出口 IP${NC}"; OUT_IP=""; fi
   fi
-  ask_protocol both
-
-  # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
-  local conflict _ow=""
-  conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
-  if [ -n "$conflict" ]; then
-    local merge_id
-    merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
-    if [ -n "$merge_id" ]; then
-      echo ""
-      merge_targets_into_rule "$merge_id" "$REMOTE"
-      sleep 1
-      return 0
-    fi
+  # 同端口已存在规则：协议强制和已有规则统一，不再询问，直接并入负载均衡组
+  local merge_id
+  merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "both" "$LISTEN_IP")
+  if [ -n "$merge_id" ]; then
+    echo ""
+    merge_targets_into_rule "$merge_id" "$REMOTE"
+    sleep 1
+    return 0
   fi
+
+  ask_protocol both
 
   echo ""
   echo -e "${YELLOW}正在测试与出口服务器的连通性...${NC}"
