@@ -194,6 +194,7 @@ list_rule_ids() {
 save_current_rule() {
   local f; f=$(rule_file "$RULE_ID")
   mkdir -p "$RULES_DIR"
+  chmod 700 "$CONF_DIR" "$RULES_DIR" 2>/dev/null || true
   cat > "$f" <<EOF
 RULE_ID='$RULE_ID'
 RULE_NAME='$(printf '%s' "$RULE_NAME" | tr -d "'\\r\\n")'
@@ -211,6 +212,7 @@ ENABLED='$ENABLED'
 NOTE='$(printf '%s' "$NOTE" | tr -d "'\\r\\n")'
 CREATED_TIME='$CREATED_TIME'
 EOF
+  chmod 600 "$f" 2>/dev/null || true
 }
 
 next_rule_id() {
@@ -839,6 +841,27 @@ rule_line() {
   fi
 }
 
+health_prune_stale() {
+  # 只保留当前存在的规则 ID 的健康条目
+  [ -f "$HEALTH_FILE" ] || return 0
+  local ids=" " id
+  for id in $(list_rule_ids); do ids+="$id "; done
+  (
+    if command -v flock >/dev/null 2>&1; then
+      if { true >>"/run/nf-health.lock"; } 2>/dev/null; then
+        exec 8>>"/run/nf-health.lock"
+        flock -w 10 8 2>/dev/null || true
+      fi
+    fi
+    while IFS= read -r _line; do
+      hid="${_line%%|*}"
+      case "$hid" in ''|'#'*) continue ;; esac
+      case "$ids" in *" $hid "*) printf '%s\n' "$_line" ;; esac
+    done < "$HEALTH_FILE" > "$HEALTH_FILE.tmp.$$"
+    mv -f "$HEALTH_FILE.tmp.$$" "$HEALTH_FILE"
+  )
+}
+
 health_cleanup_rule() {
   # 在健康脚本同一把锁下清理某规则的条目，避免读改写竞争把别的条目盖掉
   local id="$1"
@@ -1062,6 +1085,7 @@ import_rules() {
     return 1
   fi
   if commit_or_rollback; then
+    health_prune_stale
     msg_ok "导入完成，规则数: $(list_rule_ids | wc -l)"
   else
     msg_err "导入失败，已恢复原配置"
@@ -1189,7 +1213,12 @@ for key in "${!NEW[@]}"; do
   IFS='|' read -r status fail succ firstfail <<< "${NEW[$key]}"
   echo "${key}|${status}|${fail}|${succ}|${firstfail}" >> "$tmp"
 done
-mv -f "$tmp" "$HEALTH_FILE"
+# 内容没变就不落盘（避免每 5 秒改 mtime/刷盘）
+if [ -f "$HEALTH_FILE" ] && cmp -s "$tmp" "$HEALTH_FILE"; then
+  rm -f "$tmp"
+else
+  mv -f "$tmp" "$HEALTH_FILE"
+fi
 
 if [ "$changed" -eq 1 ]; then
   "$NFTBIN" render --quiet || true
