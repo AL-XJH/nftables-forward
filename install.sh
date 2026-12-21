@@ -154,13 +154,25 @@ setup_sysctl() {
       echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
     fi
   fi
+  # 极简 Debian/容器镜像可能没有 sysctl 命令，直接写 /proc 兜底
   sysctl -p "$f" >/dev/null 2>&1 || sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-  if [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" != "1" ]; then
+  if [ "$(read_ip_forward)" != "1" ]; then
+    echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+  fi
+  if [ "$(read_ip_forward)" != "1" ]; then
     err "开启 ip_forward 失败，请手动检查 net.ipv4.ip_forward"
     return 1
   fi
   ok "已开启 ip_forward（$f）"
   return 0
+}
+
+read_ip_forward() {
+  if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+    cat /proc/sys/net/ipv4/ip_forward 2>/dev/null
+  elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -n net.ipv4.ip_forward 2>/dev/null
+  fi
 }
 
 setup_service() {
@@ -346,7 +358,7 @@ do_uninstall() {
     fi
   fi
   rm -rf /var/lib/nf
-  ok "已卸载（ip_forward 当前值 $(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo ?)，如需关闭请 sysctl -w net.ipv4.ip_forward=0）"
+  ok "已卸载（ip_forward 当前值 $(read_ip_forward | tr -d '\n' || true)，如需关闭请 sysctl -w net.ipv4.ip_forward=0 或 echo 0 > /proc/sys/net/ipv4/ip_forward）"
 }
 
 case "${1:-install}" in

@@ -496,16 +496,16 @@ apply_nft() {
     local err
     if ! err=$(nft -c -f "$tmp" 2>&1); then
       # 只有错误确实是 flowtable 表达式不被支持时才回退重试，且不写死设置、不粘住
-      if [ "$NOFT" != "1" ] && grep -q 'flowtable' "$tmp" && printf '%s' "$err" | grep -qiE 'flowtable|No such file|Operation not supported|not supported'; then
+      if [ "$NOFT" != "1" ] && grep -q 'flowtable' "$tmp" && printf '%s' "$err" | grep -qiE 'flowtable|No such file|Operation not supported|not supported|syntax error'; then
         NOFT=1
         [ -z "$quiet" ] && msg_warn "内核不支持 flowtable，本次自动回退（下次仍会尝试）"
         generate_nft_body > "$tmp" 2>/dev/null
         if ! err=$(nft -c -f "$tmp" 2>&1); then
-          [ -z "$quiet" ] && { msg_err "nft 语法检查失败，未应用："; echo "$err" >&2; }
+          [ -z "$quiet" ] && nft_check_error "$err"
           rm -f "$tmp"; rc=1
         fi
       else
-        [ -z "$quiet" ] && { msg_err "nft 语法检查失败，未应用："; echo "$err" >&2; }
+        [ -z "$quiet" ] && nft_check_error "$err"
         rm -f "$tmp"; rc=1
       fi
     fi
@@ -551,6 +551,18 @@ apply_nft() {
 }
 
 table_exists() { nft list table ip "$TABLE" >/dev/null 2>&1; }
+
+nft_check_error() {
+  # 统一打印 nft -c 校验失败信息 + 常见原因提示
+  local err="$1"
+  msg_err "nft 语法检查失败，未应用："
+  printf '%s\n' "$err" >&2
+  if printf '%s' "$err" | grep -qi 'No such file'; then
+    echo "  提示: 可能是内核缺 numgen/jhash 表达式（多目标负载均衡需要），或规则引用了不存在的网卡" >&2
+  elif printf '%s' "$err" | grep -qi 'syntax error'; then
+    echo "  提示: nft 版本过旧或某条表达式不支持，可对比 nft --version" >&2
+  fi
+}
 
 ensure_forward_accept() {
   # Docker 等会把 FORWARD 默认策略设成 DROP：那张表比我们的 accept 优先，转发会被直接丢掉。
@@ -1018,7 +1030,7 @@ show_status() {
     msg_warn "nft 表 ip $TABLE 尚未加载（未安装或无启用规则）"
   fi
   echo ""
-  echo "  ip_forward: $(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo ?)"
+  echo "  ip_forward: $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || sysctl -n net.ipv4.ip_forward 2>/dev/null || echo ?)"
   echo "  规则文件: $(list_rule_ids | wc -l) 条"
   if [ -f "$NFT_FILE" ]; then
     grep -q 'flowtable ft' "$NFT_FILE" && echo "  连接加速: 已启用（flowtable 快路径）" || echo "  连接加速: 未启用"
