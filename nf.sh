@@ -767,7 +767,7 @@ ask_targets() {
   fi
   local t
   while true; do
-    rd "出口服务器的IP地址或域名(多IP用逗号分隔做负载均衡；IPv6 直接写如 2001:db8::1)${def_ip:+，回车默认 $def_ip}: " t
+    rd "出口服务器的IP或域名(多IP逗号分隔)${def_ip:+，回车默认 $def_ip}: " t
     [ -n "$t" ] || t="$def_ip"
     t="$(echo "$t" | tr -d ' ')"
     if [ -z "$t" ]; then echo "已返回"; return 1; fi
@@ -854,8 +854,6 @@ ask_balance() {
     echo -e "${RED}权重需为 1-16 的整数${NC}"
   done
 
-  # 多目标即默认开启故障转移（主菜单 5 可单独关闭）
-  [ "${FAILOVER:-false}" = "true" ] && echo -e "${GREEN}故障转移: 已开启（目标不可用自动摘除，主菜单 5 可关闭）${NC}"
   return 0
 }
 
@@ -927,14 +925,14 @@ add_rule_wizard() {
   echo -e "${YELLOW}=== 添加新转发配置 ===${NC}"
   echo ""
   local adv=""
-  rd "是否设置高级项(出入口 IP / 出入口网卡)？[y/N]: " adv
+  rd "是否设置高级项？[y/N]: " adv
   if [[ "$adv" =~ ^[Yy]$ ]]; then
-    rd "入口 IP (留空=本机任意；IPv4/IPv6 均可): " LISTEN_IP
+    rd "入口 IP (留空=任意): " LISTEN_IP
     LISTEN_IP="$(echo "$LISTEN_IP" | tr -d ' ')"
     if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP" && ! valid_ipv6 "$LISTEN_IP"; then
       echo -e "${RED}IP 不合法，已按任意处理${NC}"; LISTEN_IP=""
     fi
-    rd "入口网卡 (留空=全部，如 eth0): " IN_IFACE
+    rd "入口网卡 (留空=全部): " IN_IFACE
     IN_IFACE="$(echo "$IN_IFACE" | tr -d ' ')"
     if [ -n "$IN_IFACE" ]; then
       if ! valid_iface_name "$IN_IFACE"; then
@@ -943,12 +941,12 @@ add_rule_wizard() {
         echo -e "${YELLOW}! 本机当前没有 $IN_IFACE，仍按该网卡名写入${NC}"
       fi
     fi
-    rd "出口 IP (留空=自动选源地址；IPv4/IPv6 均可): " OUT_IP
+    rd "出口 IP (留空=自动): " OUT_IP
     OUT_IP="$(echo "$OUT_IP" | tr -d ' ')"
     if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP" && ! valid_ipv6 "$OUT_IP"; then
       echo -e "${RED}IP 不合法，已按自动处理${NC}"; OUT_IP=""
     fi
-    rd "出口网卡 (留空=按路由，如 eth0): " OUT_IFACE
+    rd "出口网卡 (留空=按路由): " OUT_IFACE
     OUT_IFACE="$(echo "$OUT_IFACE" | tr -d ' ')"
     if [ -n "$OUT_IFACE" ]; then
       if ! valid_iface_name "$OUT_IFACE"; then
@@ -1633,7 +1631,6 @@ failover_menu() {
       echo -e "  ${BLUE}暂无多目标（负载均衡）规则${NC}"
       echo ""
     fi
-    echo -e "${BLUE}说明:${NC} 每 5 秒探活（TCP / 纯 UDP 用 nc），连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复；故障转移默认随多目标开启"
     echo ""
     echo "请选择操作:"
     echo -e "${GREEN}1.${NC} 开启/关闭故障转移"
@@ -1655,7 +1652,7 @@ failover_menu() {
             commit_or_rollback || true
             echo -e "${GREEN}✓ 规则 [$sid] 只有 1 个目标，故障转移已关闭${NC}"
           else
-            echo -e "${RED}规则 [$sid] 只有 1 个目标，故障转移只在多目标（负载均衡）规则下有意义${NC}"
+            echo -e "${RED}规则 [$sid] 只有 1 个目标，无需故障转移${NC}"
             sleep 2
           fi
           continue
@@ -1740,7 +1737,7 @@ main_menu() {
     echo -e "${GREEN}1.${NC} 添加规则"
     echo -e "${GREEN}2.${NC} 编辑规则"
     echo -e "${GREEN}3.${NC} 删除规则"
-    echo -e "${BLUE}4.${NC} 负载均衡管理"
+    echo -e "${BLUE}4.${NC} 负载均衡"
     echo -e "${BLUE}5.${NC} 查看状态"
     echo -e "${GREEN}6.${NC} 重载规则"
     echo -e "${GREEN}7.${NC} 导入/导出"
