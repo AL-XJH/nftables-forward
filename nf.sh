@@ -232,6 +232,13 @@ load_rule() {
 
 rule_file() { echo "$RULES_DIR/rule-$1.conf"; }
 
+target_count() {
+  # REMOTE 里目标个数（空则 0）
+  local n=0 t
+  for t in $(printf '%s' "${REMOTE:-}" | tr ',' ' '); do [ -n "$t" ] && n=$((n + 1)); done
+  echo "$n"
+}
+
 list_rule_ids() {
   local f
   for f in "$RULES_DIR"/rule-*.conf; do
@@ -1054,8 +1061,8 @@ rule_line() {
   if [ "$BALANCE" != "off" ] && [ -n "$BALANCE" ]; then
     if [ "$BALANCE" = "iphash" ]; then extra+=" | 源IP哈希"; else extra+=" | 轮询"; fi
     [ -n "$WEIGHTS" ] && extra+=" 权重 $WEIGHTS"
-    [ "$FAILOVER" = "true" ] && extra+=" | 故障转移"
-  elif [ "$FAILOVER" = "true" ]; then
+    [ "$FAILOVER" = "true" ] && [ "$(target_count)" -gt 1 ] && extra+=" | 故障转移"
+  elif [ "$FAILOVER" = "true" ] && [ "$(target_count)" -gt 1 ]; then
     extra+=" | 故障转移"
   fi
   local name="${RULE_NAME:-未命名}"
@@ -1456,6 +1463,8 @@ for f in "$RULES_DIR"/rule-*.conf; do
   [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ] || continue
   RULE_ID="$(basename "$f" .conf)"; RULE_ID="${RULE_ID#rule-}"
   IFS=',' read -ra targets <<< "$REMOTE"
+  # 单目标规则谈不上故障转移，不探活
+  [ "${#targets[@]}" -le 1 ] && continue
   for t in "${targets[@]}"; do
     t="$(echo "$t" | tr -d ' ')"
     [ -n "$t" ] || continue
@@ -1586,7 +1595,10 @@ failover_menu() {
       echo -e "${BLUE}当前配置:${NC}"
       for id in $ids; do
         load_rule "$(rule_file "$id")" || continue
-        if [ "$FAILOVER" = "true" ]; then
+        local tcnt; tcnt=$(target_count)
+        if [ "$tcnt" -le 1 ]; then
+          echo -e "  • [${GRAY}$id${NC}] ${RULE_NAME:-未命名}: 单目标规则，无需故障转移"
+        elif [ "$FAILOVER" = "true" ]; then
           echo -e "  • [${GREEN}$id${NC}] ${RULE_NAME:-未命名}: 故障转移 ${GREEN}已开启${NC}"
         else
           echo -e "  • [${GRAY}$id${NC}] ${RULE_NAME:-未命名}: 故障转移 ${GRAY}未开启${NC}"
@@ -1620,6 +1632,20 @@ failover_menu() {
         local sid
         sid=$(pick_rule) || continue
         load_rule "$(rule_file "$sid")" || continue
+        if [ "$(target_count)" -le 1 ]; then
+          if [ "$FAILOVER" = "true" ]; then
+            # 历史遗留的单目标 FAILOVER=true：顺手清掉
+            FAILOVER="false"
+            rules_snapshot
+            save_current_rule
+            commit_or_rollback || true
+            echo -e "${GREEN}✓ 规则 [$sid] 只有 1 个目标，故障转移已关闭${NC}"
+          else
+            echo -e "${RED}规则 [$sid] 只有 1 个目标，故障转移只在多目标（负载均衡）规则下有意义${NC}"
+            sleep 2
+          fi
+          continue
+        fi
         if [ "$FAILOVER" = "true" ]; then FAILOVER="false"; else FAILOVER="true"; fi
         rules_snapshot
         save_current_rule
@@ -1646,7 +1672,7 @@ show_brief_status() {
     if [ "$ENABLED" = "true" ]; then
       enabled=$((enabled + 1))
       ports+="${LISTEN_PORT} "
-      [ "$FAILOVER" = "true" ] && failover_n=$((failover_n + 1))
+      if [ "$FAILOVER" = "true" ] && [ "$(target_count)" -gt 1 ]; then failover_n=$((failover_n + 1)); fi
     else
       disabled=$((disabled + 1))
     fi
