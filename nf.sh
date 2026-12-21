@@ -12,7 +12,6 @@ NFT_FILE="$CONF_DIR/nf.nft"
 HEALTH_FILE="$CONF_DIR/health.conf"
 SETTINGS_FILE="$CONF_DIR/settings.conf"
 HEALTH_SCRIPT="/usr/local/bin/nf-health.sh"
-SELF_PATH="/usr/local/bin/nf"
 TABLE="nf"
 MARK_BASE=$((0x6e6600))
 MAX_RULES=255
@@ -21,7 +20,7 @@ INIT_SYSTEM="systemd"
 # 颜色
 R='\033[0;31m'; G='\033[0;32m'; Y='\033[1;33m'; B='\033[0;34m'; C='\033[0;36m'; GRAY='\033[0;90m'; NC='\033[0m'
 # 兼容 xwPF 风格的变量名
-GREEN="$G"; BLUE="$B"; YELLOW="$Y"; RED="$R"; CYAN="$C"
+GREEN="$G"; BLUE="$B"; YELLOW="$Y"; RED="$R"
 
 msg_ok()   { echo -e "${G}✓${NC} $*"; }
 msg_err()  { echo -e "${R}✗${NC} $*" >&2; }
@@ -107,7 +106,18 @@ resolve_ipv4() {
 OFFLOAD_STATUS=""      # 本轮渲染实际启用情况
 load_settings() {
   OFFLOAD="true"; AUTO_SNAT="true"
-  [ -f "$SETTINGS_FILE" ] && { local _s; _s=$(cat "$SETTINGS_FILE" 2>/dev/null); [ -n "$_s" ] && source "$SETTINGS_FILE"; }
+  [ -f "$SETTINGS_FILE" ] || return 0
+  local line k v
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    [[ "$line" == *"="* ]] || continue
+    k="${line%%=*}"; v="${line#*=}"
+    case "$v" in \'*\') v="${v#\'}"; v="${v%\'}" ;; esac
+    case "$k" in
+      OFFLOAD) case "$v" in true|false) OFFLOAD="$v" ;; esac ;;
+      AUTO_SNAT) case "$v" in true|false) AUTO_SNAT="$v" ;; esac ;;
+    esac
+  done < "$SETTINGS_FILE"
 }
 settings_save() {
   mkdir -p "$CONF_DIR"
@@ -378,6 +388,10 @@ generate_nft_body() {
   local flow_explicit="" need_all=0 ft_devices="" ft_count=0
   local -A seen_ids=()
   for id in $ids; do
+    if ! valid_rule_id "$id"; then
+      RENDER_WARNINGS+="文件 rule-${id}.conf: 编号非法，已跳过"$'\n'
+      continue
+    fi
     local nid=$((10#$id))
     if [ -n "${seen_ids[$nid]:-}" ]; then
       RENDER_WARNINGS+="规则 $id: 与规则 ${seen_ids[$nid]} 编号重复，已跳过"$'\n'
@@ -460,7 +474,7 @@ apply_nft() {
     fi
   fi
 
-  local tmp rc=0 noft_try=0
+  local tmp rc=0
   tmp=$(mktemp "${NFT_FILE}.XXXXXX" 2>/dev/null) || { tmp="${NFT_FILE}.$$.tmp"; }
 
   NOFT="${NOFT_INHERIT:-0}"
@@ -512,11 +526,14 @@ apply_nft() {
       if [ "$ENABLED" = "true" ] && [ "$FAILOVER" = "true" ]; then _need_fo=1; break; fi
     done
     if [ "$_need_fo" = "1" ]; then
-      ensure_health_module
+      ensure_health_module "$quiet"
     fi
   fi
 
-  [ "$have_lock" = "1" ] && { flock -u 9 2>/dev/null || true; exec 9>&- 2>/dev/null || true; }
+  if [ "$have_lock" = "1" ]; then
+    flock -u 9 2>/dev/null || true
+    exec 9>&-
+  fi
   return $rc
 }
 
@@ -708,7 +725,7 @@ add_rule_wizard() {
   ask_protocol both
 
   # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
-  local conflict
+  local conflict _ow=""
   conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
   if [ -n "$conflict" ]; then
     echo ""
@@ -820,6 +837,7 @@ delete_rule() {
   [ -f "$(rule_file "$id")" ] || { msg_err "规则不存在"; return 1; }
   load_rule "$(rule_file "$id")"
   echo "将删除规则 [$id] ${RULE_NAME:-未命名} ${PROTOCOL} ${LISTEN_PORT} → ${REMOTE}"
+  local a=""
   rd "确认？[y/N]: " a
   [[ "$a" =~ ^[Yy]$ ]] || return 0
   rules_snapshot
@@ -905,7 +923,7 @@ edit_rule_menu() {
   read -r v || v=""
   if [ "$v" = "-" ]; then RULE_NAME=""; elif [ -n "$v" ]; then RULE_NAME="$v"; fi
 
-  local conflict
+  local conflict _ow=""
   conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
   if [ -n "$conflict" ]; then
     echo -e "${RED}端口冲突: $conflict 已占用该端口${NC}"
@@ -958,12 +976,13 @@ import_rules() {
   rd "导入压缩包路径: " p
   [ -f "$p" ] || { msg_err "文件不存在"; return 1; }
   local tmpd; tmpd=$(mktemp -d)
-  tar xzf "$p" -C "$tmpd" 2>/dev/null || { msg_err "解压失败"; rm -rf "$tmpd"; return 1; }
+  tar --no-same-owner --no-same-permissions -xzf "$p" -C "$tmpd" 2>/dev/null || { msg_err "解压失败"; rm -rf "$tmpd"; return 1; }
   [ -d "$tmpd/rules" ] || { msg_err "压缩包缺少 rules/ 目录"; rm -rf "$tmpd"; return 1; }
   # 校验每个规则文件（白名单解析 + 字段校验），有非法就整体拒绝
   local f n=0 bad=0 err
   for f in "$tmpd"/rules/rule-*.conf; do
     [ -f "$f" ] || continue
+    if [ -L "$f" ]; then msg_err "压缩包里含符号链接，已拒绝导入: $(basename "$f")"; rm -rf "$tmpd"; return 1; fi
     n=$((n + 1))
     if ! err=$(validate_rule_file "$f"); then
       msg_err "$(basename "$f"): ${err:-校验失败}"
@@ -973,6 +992,7 @@ import_rules() {
   if [ "$n" -eq 0 ]; then msg_err "压缩包里没有规则文件"; rm -rf "$tmpd"; return 1; fi
   if [ "$bad" -gt 0 ]; then msg_err "有 $bad 个规则文件不合法，已取消导入（现有规则未动）"; rm -rf "$tmpd"; return 1; fi
   echo "校验通过: $n 个规则文件"
+  local a=""
   rd "导入将覆盖 $RULES_DIR 现有规则，确认？[y/N]: " a
   [[ "$a" =~ ^[Yy]$ ]] || { rm -rf "$tmpd"; return 0; }
   rules_snapshot
@@ -990,6 +1010,7 @@ import_rules() {
 
 # ─────────────────────────── 故障转移模块 ───────────────────────────
 ensure_health_module() {
+  local hq="${1:-}"
   cat > "$HEALTH_SCRIPT.tmp.$$" <<'HEALTHEOF'
 #!/usr/bin/env bash
 # nf 健康检查（由 nf-health.timer 触发，默认每 5 秒）
@@ -1137,7 +1158,7 @@ Unit=nf-health.service
 WantedBy=timers.target
 EOF
       systemctl daemon-reload 2>/dev/null || true
-      systemctl enable --now nf-health.timer >/dev/null 2>&1 && msg_ok "故障转移健康检查已启用（每 5 秒）"
+      systemctl enable --now nf-health.timer >/dev/null 2>&1 && [ -z "$hq" ] && msg_ok "故障转移健康检查已启用（每 5 秒）"
       ;;
     openrc)
       cat > /usr/local/bin/nf-health-loop.sh <<'EOF'
@@ -1157,10 +1178,10 @@ depend() { need net; after firewall; }
 EOF
       chmod +x /etc/init.d/nf-health
       rc-update add nf-health default >/dev/null 2>&1
-      rc-service nf-health start >/dev/null 2>&1 && msg_ok "故障转移健康检查已启用（每 5 秒）"
+      rc-service nf-health start >/dev/null 2>&1 && [ -z "$hq" ] && msg_ok "故障转移健康检查已启用（每 5 秒）"
       ;;
     *)
-      msg_warn "未识别 init 系统，请自行安排每 5 秒执行 $HEALTH_SCRIPT"
+      [ -z "$hq" ] && msg_warn "未识别 init 系统，请自行安排每 5 秒执行 $HEALTH_SCRIPT"
       ;;
   esac
 }
@@ -1213,9 +1234,11 @@ failover_menu() {
         sid=$(pick_rule) || continue
         load_rule "$(rule_file "$sid")" || continue
         if [ "$FAILOVER" = "true" ]; then FAILOVER="false"; else FAILOVER="true"; fi
+        rules_snapshot
         save_current_rule
-        apply_nft
-        echo -e "${GREEN}✓ 规则 [$sid] 故障转移: $FAILOVER${NC}"
+        if commit_or_rollback; then
+          echo -e "${GREEN}✓ 规则 [$sid] 故障转移: $FAILOVER${NC}"
+        fi
         sleep 1
         ;;
       2)
@@ -1304,7 +1327,7 @@ main_menu() {
       5) failover_menu ;;
       6) show_status ;;
       7) apply_nft; pause ;;
-      8) echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
+      8) local e=""; echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
       0) echo -e "${BLUE}感谢使用 nf！${NC}"; exit 0 ;;
     esac
   done
