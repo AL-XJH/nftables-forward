@@ -43,6 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/instal
 - 出口网卡（`OUT_IFACE`）只是 postrouting 的 `oifname` 匹配条件，不强制路由走那张网卡；多出口要生效需自己配策略路由
 - 入口 IP 集合只收本机地址的渲染快照（含 lo），换 IP 后等 60 秒刷新或手动 `nf refresh`
 - 同端口多规则会提示冲突，需显式确认才继续
+- 若本机 `FORWARD` 默认策略是 DROP（常见于装了 Docker 的机器），别的表里的 accept 拦不住它，nf 会自动用 iptables 插一条只匹配本工具 ct mark（`0x6e66xx`）的放行规则；`nf refresh` 每 60 秒会补一次（容器/docker 重启冲掉后能自愈）。nft-only 防火墙没有 iptables 时需自己放行 `ct mark 0x6e6600/0xffffff00`
 
 ## 不做
 

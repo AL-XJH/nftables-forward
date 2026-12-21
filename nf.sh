@@ -83,12 +83,14 @@ valid_target() {
   [ -n "$h" ] && valid_port "$p" && valid_host "$h"
 }
 resolve_ipv4() {
-  # 输出 IPv4 地址；已是 IP 则原样返回
+  # 输出 IPv4 地址；已是 IP 则原样返回；只接受 IPv4（getent hosts 可能先给 IPv6）
   local h="$1" ip=""
   if valid_ipv4 "$h"; then echo "$h"; return 0; fi
   if command -v getent >/dev/null 2>&1; then
     ip=$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1}' | head -1)
-    [ -n "$ip" ] || ip=$(getent hosts "$h" 2>/dev/null | awk '{print $1}' | head -1)
+    if [ -z "$ip" ]; then
+      ip=$(getent hosts "$h" 2>/dev/null | awk '$1 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ {print $1}' | head -1)
+    fi
   fi
   if [ -z "$ip" ] && command -v nslookup >/dev/null 2>&1; then
     # 只取 Name: 之后的 Address 行，避免把 DNS 服务器地址当结果
@@ -97,7 +99,7 @@ resolve_ipv4() {
       seen && /^Address/ { sub(/^Address[^:]*:[ \t]*/, ""); sub(/:.*/, ""); print; exit }
     ')
   fi
-  [ -n "$ip" ] || return 1
+  valid_ipv4 "$ip" || return 1
   echo "$ip"
 }
 
@@ -531,6 +533,10 @@ apply_nft() {
     fi
   fi
 
+  if [ "$rc" -eq 0 ]; then
+    ensure_forward_accept "$quiet"
+  fi
+
   if [ "$have_lock" = "1" ]; then
     flock -u 9 2>/dev/null || true
     exec 9>&-
@@ -539,6 +545,23 @@ apply_nft() {
 }
 
 table_exists() { nft list table ip "$TABLE" >/dev/null 2>&1; }
+
+ensure_forward_accept() {
+  # Docker 等会把 FORWARD 默认策略设成 DROP：那张表比我们的 accept 优先，转发会被直接丢掉。
+  # 这种情况下补一条 iptables 放行（只匹配本工具 ct mark 0x6e66xx 的流），别的表不认 nft 的 accept。
+  local quiet="${1:-}"
+  command -v iptables >/dev/null 2>&1 || return 0
+  local pol
+  pol=$(iptables -S FORWARD 2>/dev/null | head -1 || true)
+  case "$pol" in *DROP*) ;; *) return 0 ;; esac
+  if iptables -C FORWARD -m connmark --mark 0x6e6600/0xffffff00 -j ACCEPT 2>/dev/null; then
+    return 0
+  fi
+  if iptables -I FORWARD 1 -m connmark --mark 0x6e6600/0xffffff00 -j ACCEPT 2>/dev/null; then
+    [ -z "$quiet" ] && msg_warn "本机 FORWARD 默认策略是 DROP，已插入 iptables 放行规则（匹配 ct mark 0x6e66xx）"
+  fi
+  return 0
+}
 
 # ─────────────────────────── 规则向导 ───────────────────────────
 ask_protocol() {
@@ -1351,8 +1374,12 @@ cmd_refresh() {
   tmp=$(mktemp "${NFT_FILE}.chk.XXXXXX" 2>/dev/null) || tmp="${NFT_FILE}.chk.$$"
   if ! generate_nft_body > "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
   # 有规则被跳过（比如 DNS 抽风解析不了）时保持旧表，不拿残缺规则覆盖
-  if [ -n "${RENDER_WARNINGS:-}" ]; then rm -f "$tmp"; return 0; fi
-  if [ -f "$NFT_FILE" ] && cmp -s "$tmp" "$NFT_FILE"; then rm -f "$tmp"; return 0; fi
+  if [ -n "${RENDER_WARNINGS:-}" ]; then rm -f "$tmp"; ensure_forward_accept --quiet; return 0; fi
+  if [ -f "$NFT_FILE" ] && cmp -s "$tmp" "$NFT_FILE"; then
+    rm -f "$tmp"
+    ensure_forward_accept --quiet
+    return 0
+  fi
   rm -f "$tmp"
   apply_nft --quiet
 }
