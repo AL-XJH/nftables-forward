@@ -753,6 +753,39 @@ add_rule_wizard() {
 
   echo -e "${YELLOW}=== 添加新转发配置 ===${NC}"
   echo ""
+  local adv=""
+  rd "是否设置高级项(出入口 IP / 出入口网卡)？[y/N]: " adv
+  if [[ "$adv" =~ ^[Yy]$ ]]; then
+    rd "入口 IP (留空=本机任意 IPv4): " LISTEN_IP
+    LISTEN_IP="$(echo "$LISTEN_IP" | tr -d ' ')"
+    if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then
+      echo -e "${RED}IPv4 不合法，已按任意处理${NC}"; LISTEN_IP=""
+    fi
+    rd "入口网卡 (留空=全部，如 eth0): " IN_IFACE
+    IN_IFACE="$(echo "$IN_IFACE" | tr -d ' ')"
+    if [ -n "$IN_IFACE" ]; then
+      if ! valid_iface_name "$IN_IFACE"; then
+        echo -e "${RED}网卡名非法，已按全部处理${NC}"; IN_IFACE=""
+      elif ! valid_iface "$IN_IFACE"; then
+        echo -e "${YELLOW}! 本机当前没有 $IN_IFACE，仍按该网卡名写入${NC}"
+      fi
+    fi
+    rd "出口 IP (留空=自动选源地址): " OUT_IP
+    OUT_IP="$(echo "$OUT_IP" | tr -d ' ')"
+    if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then
+      echo -e "${RED}IPv4 不合法，已按自动处理${NC}"; OUT_IP=""
+    fi
+    rd "出口网卡 (留空=按路由，如 eth0): " OUT_IFACE
+    OUT_IFACE="$(echo "$OUT_IFACE" | tr -d ' ')"
+    if [ -n "$OUT_IFACE" ]; then
+      if ! valid_iface_name "$OUT_IFACE"; then
+        echo -e "${RED}网卡名非法，已按按路由处理${NC}"; OUT_IFACE=""
+      elif ! valid_iface "$OUT_IFACE"; then
+        echo -e "${YELLOW}! 本机当前没有 $OUT_IFACE，仍按该网卡名写入${NC}"
+      fi
+    fi
+    echo ""
+  fi
   echo -e "${BLUE}回车使用随机端口${NC}"
   local p
   while true; do
@@ -762,27 +795,9 @@ add_rule_wizard() {
     echo -e "${RED}无效端口号，请输入 1-65535 之间的数字${NC}"
   done
   echo ""
-  rd "入口网卡(客户端连接网卡,回车默认全部): " IN_IFACE
-  IN_IFACE="$(echo "$IN_IFACE" | tr -d ' ')"
-  if [ -n "$IN_IFACE" ]; then
-    if ! valid_iface_name "$IN_IFACE"; then
-      echo -e "${RED}网卡名非法，已按全部处理${NC}"; IN_IFACE=""
-    elif ! valid_iface "$IN_IFACE"; then
-      echo -e "${YELLOW}! 本机当前没有 $IN_IFACE，仍按该网卡名写入${NC}"
-    fi
-  fi
 
   ask_targets || return 0
   ask_protocol both
-
-  echo ""
-  echo -ne "出口网卡(回车按路由，如 eth0): "
-  read -r OUT_IFACE || OUT_IFACE=""
-  OUT_IFACE="$(echo "$OUT_IFACE" | tr -d ' ')"
-  if [ -n "$OUT_IFACE" ]; then
-    valid_iface_name "$OUT_IFACE" || { echo -e "${RED}网卡名非法，已按按路由处理${NC}"; OUT_IFACE=""; }
-    [ -n "$OUT_IFACE" ] && ! valid_iface "$OUT_IFACE" && echo -e "${YELLOW}! 本机当前没有 $OUT_IFACE，仍按该网卡名写入${NC}"
-  fi
 
   # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
   local conflict _ow=""
