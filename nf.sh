@@ -963,6 +963,20 @@ add_rule_wizard() {
   echo ""
 
   ask_targets new || return 0
+  # 高级项里填的入口/出口 IP 必须和目标的地址族一致（能当场判断的字面量直接修正）
+  local _t0 _h0 _p0 _fam0=""
+  for _t0 in $(printf '%s' "$REMOTE" | tr ',' ' '); do
+    IFS='|' read -r _h0 _p0 < <(split_target "$_t0")
+    if valid_ipv4 "$_h0"; then _fam0=4; break; fi
+    if valid_ipv6 "$_h0"; then _fam0=6; break; fi
+  done
+  if [ "$_fam0" = "4" ]; then
+    if [ -n "$LISTEN_IP" ] && valid_ipv6 "$LISTEN_IP"; then echo -e "${YELLOW}! 入口 IP 是 IPv6 但目标是 IPv4，已清空入口 IP${NC}"; LISTEN_IP=""; fi
+    if [ -n "$OUT_IP" ] && valid_ipv6 "$OUT_IP"; then echo -e "${YELLOW}! 出口 IP 是 IPv6 但目标是 IPv4，已清空出口 IP${NC}"; OUT_IP=""; fi
+  elif [ "$_fam0" = "6" ]; then
+    if [ -n "$LISTEN_IP" ] && valid_ipv4 "$LISTEN_IP"; then echo -e "${YELLOW}! 入口 IP 是 IPv4 但目标是 IPv6，已清空入口 IP${NC}"; LISTEN_IP=""; fi
+    if [ -n "$OUT_IP" ] && valid_ipv4 "$OUT_IP"; then echo -e "${YELLOW}! 出口 IP 是 IPv4 但目标是 IPv6，已清空出口 IP${NC}"; OUT_IP=""; fi
+  fi
   ask_protocol both
 
   # 端口冲突检查（同入口 IP + 同端口 + 协议重叠）
@@ -1219,6 +1233,21 @@ edit_rule_menu() {
   done
   local cnt="${#arr_ip[@]}"
   if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; FAILOVER="false"; else ask_balance "$cnt"; fi
+
+  # 入口/出口 IP 与目标族不一致时清掉（字面量能当场判断的）
+  local _t0 _h0 _p0 _fam0=""
+  for _t0 in $(printf '%s' "$REMOTE" | tr ',' ' '); do
+    IFS='|' read -r _h0 _p0 < <(split_target "$_t0")
+    if valid_ipv4 "$_h0"; then _fam0=4; break; fi
+    if valid_ipv6 "$_h0"; then _fam0=6; break; fi
+  done
+  if [ "$_fam0" = "4" ]; then
+    if [ -n "$LISTEN_IP" ] && valid_ipv6 "$LISTEN_IP"; then echo -e "${YELLOW}! 入口 IP 与目标族不一致，已清空${NC}"; LISTEN_IP=""; fi
+    if [ -n "$OUT_IP" ] && valid_ipv6 "$OUT_IP"; then echo -e "${YELLOW}! 出口 IP 与目标族不一致，已清空${NC}"; OUT_IP=""; fi
+  elif [ "$_fam0" = "6" ]; then
+    if [ -n "$LISTEN_IP" ] && valid_ipv4 "$LISTEN_IP"; then echo -e "${YELLOW}! 入口 IP 与目标族不一致，已清空${NC}"; LISTEN_IP=""; fi
+    if [ -n "$OUT_IP" ] && valid_ipv4 "$OUT_IP"; then echo -e "${YELLOW}! 出口 IP 与目标族不一致，已清空${NC}"; OUT_IP=""; fi
+  fi
 
   ask_protocol "$PROTOCOL"
 
@@ -1709,10 +1738,15 @@ cmd_refresh() {
   tmp=$(mktemp "${NFT_FILE}.chk.XXXXXX" 2>/dev/null) || tmp="${NFT_FILE}.chk.$$"
   if ! generate_nft_body > "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
   # 有规则被跳过（比如 DNS 抽风解析不了）时保持旧表，不拿残缺规则覆盖
-  if [ -n "${RENDER_WARNINGS:-}" ]; then rm -f "$tmp"; ensure_forward_accept --quiet; return 0; fi
+  if [ -n "${RENDER_WARNINGS:-}" ]; then
+    rm -f "$tmp"; ensure_forward_accept --quiet
+    [ "${V6_USED:-0}" = "1" ] && ensure_v6_forward --quiet
+    return 0
+  fi
   if [ -f "$NFT_FILE" ] && cmp -s "$tmp" "$NFT_FILE"; then
     rm -f "$tmp"
     ensure_forward_accept --quiet
+    [ "${V6_USED:-0}" = "1" ] && ensure_v6_forward --quiet
     return 0
   fi
   rm -f "$tmp"
