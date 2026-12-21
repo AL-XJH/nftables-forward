@@ -1482,14 +1482,14 @@ main_menu() {
     [ -z "$ids" ] && echo -e "${BLUE}暂无规则${NC}"
     echo ""
     echo "请选择操作:"
-    echo -e "${GREEN}1.${NC} 添加转发规则"
-    echo -e "${GREEN}2.${NC} 编辑现有规则"
+    echo -e "${GREEN}1.${NC} 添加规则"
+    echo -e "${GREEN}2.${NC} 编辑规则"
     echo -e "${GREEN}3.${NC} 删除规则"
-    echo -e "${GREEN}4.${NC} 启用/禁用规则"
+    echo -e "${GREEN}4.${NC} 启用/禁用"
     echo -e "${BLUE}5.${NC} 故障转移"
-    echo -e "${BLUE}6.${NC} 查看运行状态"
-    echo -e "${GREEN}7.${NC} 重载规则（立即生效）"
-    echo -e "${GREEN}8.${NC} 一键导出/导入配置"
+    echo -e "${BLUE}6.${NC} 查看状态"
+    echo -e "${GREEN}7.${NC} 重载规则"
+    echo -e "${GREEN}8.${NC} 导入/导出"
     echo -e "${YELLOW}0.${NC} 退出"
     echo ""
     rd "请输入选择 [0-8]: " o
@@ -1503,7 +1503,7 @@ main_menu() {
       5) failover_menu ;;
       6) show_status pause ;;
       7) apply_nft; pause ;;
-      8) local e=""; echo -e "${GREEN}1.${NC} 导出配置    ${GREEN}2.${NC} 导入配置"; rd "请选择 [1-2]: " e; case "$e" in 1) export_rules ;; 2) import_rules ;; esac ;;
+      8) local e=""; echo -e "${GREEN}1.${NC} 导入配置    ${GREEN}2.${NC} 导出配置"; rd "请选择 [1-2]: " e; case "$e" in 1) import_rules ;; 2) export_rules ;; esac ;;
       0) echo -e "${BLUE}感谢使用 nf！${NC}"; exit 0 ;;
     esac
   done
