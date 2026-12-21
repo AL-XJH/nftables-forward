@@ -191,6 +191,7 @@ setup_service() {
       echo "stop() {"
       echo "  ebegin \"Stopping nf rules\""
       echo "  $NFT_BIN delete table ip $TABLE 2>/dev/null"
+      echo "  $NFT_BIN delete table ip6 $TABLE 2>/dev/null"
       echo "  eend 0"
       echo "}"
     } > /etc/init.d/nf
@@ -231,6 +232,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=$BIN boot
 ExecStop=-$NFT_BIN delete table ip $TABLE
+ExecStop=-$NFT_BIN delete table ip6 $TABLE
 
 [Install]
 WantedBy=multi-user.target
@@ -265,14 +267,14 @@ EOF
 start_service() {
   detect_init
   if [ "$INIT_SYSTEM" = "systemd" ]; then
-    if systemctl start nf.service >/dev/null 2>&1; then
+    if systemctl restart nf.service >/dev/null 2>&1; then
       ok "nf.service 已启动"
     else
       err "nf.service 启动失败，可手动运行 nf render 查看报错"
       return 1
     fi
   elif [ "$INIT_SYSTEM" = "openrc" ]; then
-    if rc-service nf start >/dev/null 2>&1; then
+    if rc-service nf restart >/dev/null 2>&1; then
       ok "nf 服务已启动"
     else
       err "nf 服务启动失败，可手动运行 nf render 查看报错"
@@ -337,6 +339,7 @@ do_uninstall() {
   rm -f /etc/systemd/system/nf-refresh.service /etc/systemd/system/nf-refresh.timer
   rm -f /etc/init.d/nf /etc/init.d/nf-health /etc/init.d/nf-refresh "$HEALTH_LOOP" "$REFRESH_LOOP"
   "$NFT_BIN" delete table ip "$TABLE" >/dev/null 2>&1 || true
+  "$NFT_BIN" delete table ip6 "$TABLE" >/dev/null 2>&1 || true
   # 清掉安装时可能插过的 iptables 放行规则（FORWARD 默认 DROP 的机器）
   if command -v iptables >/dev/null 2>&1; then
     i=0

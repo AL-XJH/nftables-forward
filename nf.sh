@@ -5,7 +5,7 @@
 # 仅做 L4 (TCP/UDP) 转发；不含加密伪装、流量统计、限速。
 set -uo pipefail
 
-SCRIPT_VERSION="v2.2.0"
+SCRIPT_VERSION="v2.3.0"
 CONF_DIR="/etc/nf"
 RULES_DIR="$CONF_DIR/rules"
 NFT_FILE="$CONF_DIR/nf.nft"
@@ -280,9 +280,15 @@ EOF
 }
 
 next_rule_id() {
-  local id
+  # 按数值判断占用（rule-01.conf 与 rule-1.conf 视为同一 ID）
+  local id used=" " nid
+  for nid in $(list_rule_ids); do
+    [[ "$nid" =~ ^[0-9]+$ ]] || continue
+    used+="$((10#$nid)) "
+  done
   for ((id = 1; id <= MAX_RULES; id++)); do
-    [ -f "$(rule_file "$id")" ] || { echo "$id"; return 0; }
+    case "$used" in *" $id "*) continue ;; esac
+    echo "$id"; return 0
   done
   echo $((MAX_RULES + 1))
 }
@@ -901,7 +907,9 @@ validate_rule_file() {
   if ! valid_rule_id "$fn"; then echo "文件名 ID 非法: rule-$fn.conf"; return 1; fi
   (
     reset_rule_vars
+    ENABLED=""
     load_rule_from_file "$f" || exit 1
+    case "$ENABLED" in true|false) ;; *) echo "ENABLED 缺失或非法: $ENABLED"; exit 1 ;; esac
     case "$PROTOCOL" in tcp|udp|both) ;; *) echo "协议非法: $PROTOCOL"; exit 1 ;; esac
     case "${BALANCE:-off}" in off|roundrobin|iphash|'') ;; *) echo "均衡模式非法: $BALANCE"; exit 1 ;; esac
     case "${FAILOVER:-false}" in true|false) ;; *) echo "故障转移标记非法: $FAILOVER"; exit 1 ;; esac
@@ -1018,7 +1026,13 @@ add_rule_wizard() {
   IFS='|' read -r _h _t < <(split_target "${REMOTE%%,*}")
   if valid_ipv4 "$_h" || valid_ipv6 "$_h"; then _ip="$_h"
   else _ip=$(resolve_ipv4 "$_h" 2>/dev/null || resolve_ipv6 "$_h" 2>/dev/null || echo "$_h"); fi
-  if NF_H="$_ip" NF_P="$_t" timeout --foreground 3 bash -c 'exec 3<>"/dev/tcp/$NF_H/$NF_P"' 2>/dev/null; then
+  if NF_H="$_ip" NF_P="$_t" bash -c '
+    if timeout --foreground 1 true 2>/dev/null; then
+      timeout --foreground 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""
+    else
+      timeout 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""
+    fi
+  ' 2>/dev/null; then
     echo -e "${GREEN}✓ 连接测试成功！${NC}"
   else
     echo -e "${YELLOW}! 连接测试失败${NC}"
@@ -1517,17 +1531,29 @@ SUCC_THRESHOLD=2
 COOLDOWN=120
 
 probe() {
-  # 通过环境变量传 host/port 给内层 bash（避免二次解析）；--foreground 让 timeout 不切进程组，
-  # 避免 bash 打 "Terminated" 噪声
+  # GNU timeout 用 --foreground（不切进程组，避免 bash 打 Terminated 噪声）；
+  # BusyBox timeout 不认 --foreground，退回普通 timeout 并在外层 bash 吞掉 stderr
   local host="$1" port="$2"
-  NF_H="$host" NF_P="$port" timeout --foreground 3 bash -c 'exec 3<>"/dev/tcp/$NF_H/$NF_P"' 2>/dev/null
+  NF_H="$host" NF_P="$port" bash -c '
+    if timeout --foreground 1 true 2>/dev/null; then
+      timeout --foreground 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""
+    else
+      timeout 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""
+    fi
+  ' 2>/dev/null
 }
 
 probe_udp() {
   # 纯 UDP 规则没有 TCP 握手，只能 nc -zu 粗测；没有 nc 时视为正常，不误摘除
   local host="$1" port="$2"
   command -v nc >/dev/null 2>&1 || return 0
-  NF_H="$host" NF_P="$port" timeout --foreground 3 nc -zu "$NF_H" "$NF_P" 2>/dev/null
+  NF_H="$host" NF_P="$port" bash -c '
+    if timeout --foreground 1 true 2>/dev/null; then
+      timeout --foreground 3 nc -zu "$NF_H" "$NF_P"
+    else
+      timeout 3 nc -zu "$NF_H" "$NF_P"
+    fi
+  ' 2>/dev/null
 }
 
 load_rule_from_file() {
