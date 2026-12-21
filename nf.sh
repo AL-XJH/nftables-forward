@@ -991,20 +991,13 @@ add_rule_wizard() {
   conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
   if [ -n "$conflict" ]; then
     local merge_id
-    merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP" "$IN_IFACE" "$OUT_IP" "$OUT_IFACE")
+    merge_id=$(find_mergeable_rule "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
     if [ -n "$merge_id" ]; then
       echo ""
-      if merge_targets_into_rule "$merge_id" "$REMOTE"; then
-        sleep 1
-        return 0
-      fi
+      merge_targets_into_rule "$merge_id" "$REMOTE"
+      sleep 1
       return 0
     fi
-    echo ""
-    echo -e "${YELLOW}端口 $LISTEN_PORT 已被 $conflict 占用，配置不同无法合并为负载均衡${NC}"
-    rd "仍要作为独立规则添加？[Y/n]: " _ow
-    _ow="${_ow:-y}"
-    [[ "$_ow" =~ ^[Nn]$ ]] && { echo "已返回"; return 0; }
   fi
 
   echo ""
@@ -1050,10 +1043,10 @@ check_port_conflict() {
   echo "$conflict"
 }
 
-# 同端口冲突且其余配置一致时，可合并进已有规则做负载均衡；echo 可合并的规则 ID
+# 同端口冲突时找要合并进去的已有规则（按 ID 顺序第一条协议重叠的）；echo 规则 ID
 find_mergeable_rule() {
-  local self="$1" port="$2" proto="$3" lip="$4" inif="$5" outip="$6" outif="$7"
-  local cid hits=0 hit="" cport cproto clip
+  local self="$1" port="$2" proto="$3" lip="$4"
+  local cid cport cproto clip
   for cid in $(list_rule_ids); do
     [ "$cid" = "$self" ] && continue
     load_rule "$(rule_file "$cid")" || continue
@@ -1061,13 +1054,10 @@ find_mergeable_rule() {
     cport="$LISTEN_PORT"; cproto="$PROTOCOL"; clip="$LISTEN_IP"
     [ "$cport" = "$port" ] && [ "$clip" = "$lip" ] || continue
     if [ "$cproto" = "$proto" ] || [ "$cproto" = "both" ] || [ "$proto" = "both" ]; then
-      hits=$((hits + 1))
-      if [ "$cproto" = "$proto" ] && [ "$IN_IFACE" = "$inif" ] && [ "$OUT_IP" = "$outip" ] && [ "$OUT_IFACE" = "$outif" ]; then
-        hit="$cid"
-      fi
+      echo "$cid"
+      return 0
     fi
   done
-  if [ "$hits" -eq 1 ] && [ -n "$hit" ]; then echo "$hit"; fi
 }
 
 # 把新目标并入已有规则，成为多目标负载均衡组（原版按端口组管理的行为）
