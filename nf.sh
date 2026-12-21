@@ -89,6 +89,8 @@ valid_host() {
   [ -n "$h" ] || return 1
   valid_ipv4 "$h" && return 0
   valid_ipv6 "$h" && return 0
+  # 纯数字/带点纯数字（如 515、1.2.3）不是合法域名，按写错的 IP 处理
+  [[ "$h" =~ ^[0-9.]+$ ]] && return 1
   [[ "$h" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?\.?$ ]]
 }
 # 目标 token "host:port" / "[v6]:port" 拆成 host|port（host 不带方括号）
@@ -999,9 +1001,10 @@ add_rule_wizard() {
       return 0
     fi
     echo ""
-    echo -e "${RED}端口冲突: $conflict 已占用该端口${NC}"
-    rd "仍然要添加（覆盖成同端口多规则）？[y/N]: " _ow
-    [[ "$_ow" =~ ^[Yy]$ ]] || { echo "已返回"; return 0; }
+    echo -e "${YELLOW}端口 $LISTEN_PORT 已被 $conflict 占用，配置不同无法合并为负载均衡${NC}"
+    rd "仍要作为独立规则添加？[Y/n]: " _ow
+    _ow="${_ow:-y}"
+    [[ "$_ow" =~ ^[Nn]$ ]] && { echo "已返回"; return 0; }
   fi
 
   echo ""
@@ -1347,9 +1350,10 @@ edit_rule_menu() {
   local conflict _ow=""
   conflict=$(check_port_conflict "$RULE_ID" "$LISTEN_PORT" "$PROTOCOL" "$LISTEN_IP")
   if [ -n "$conflict" ]; then
-    echo -e "${RED}端口冲突: $conflict 已占用该端口${NC}"
-    rd "仍然保存（同端口多规则）？[y/N]: " _ow
-    [[ "$_ow" =~ ^[Yy]$ ]] || { echo "已取消"; return 0; }
+    echo -e "${YELLOW}端口 $LISTEN_PORT 已被 $conflict 占用${NC}"
+    rd "仍要保存为独立规则？[Y/n]: " _ow
+    _ow="${_ow:-y}"
+    [[ "$_ow" =~ ^[Nn]$ ]] && { echo "已取消"; return 0; }
   fi
 
   rules_snapshot
