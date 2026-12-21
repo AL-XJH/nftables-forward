@@ -933,11 +933,14 @@ health_cleanup_rule() {
 
 pick_rule() {
   # 列出规则并让用户选一个；回车返回，echo 选中的 ID
-  local ids id
+  # 参数 noprint: 列表已经在屏幕上了（主菜单），不再重复打印
+  local noprint="${1:-}" ids id
   ids=$(list_rule_ids)
-  if [ -z "$ids" ]; then echo "暂无配置" >&2; return 1; fi
-  for id in $ids; do rule_line "$id"; done >&2
-  echo "" >&2
+  if [ -z "$ids" ]; then echo "暂无规则" >&2; return 1; fi
+  if [ "$noprint" != "noprint" ]; then
+    for id in $ids; do rule_line "$id"; done >&2
+    echo "" >&2
+  fi
   local sel
   read -r -p "请输入规则 ID (回车返回): " sel || return 1
   [ -n "$sel" ] || return 1
@@ -1421,13 +1424,14 @@ failover_menu() {
 }
 
 show_brief_status() {
-  local ids id enabled=0 disabled=0 ports=""
+  local ids id enabled=0 disabled=0 failover_n=0 ports=""
   ids=$(list_rule_ids)
   for id in $ids; do
     load_rule "$(rule_file "$id")" || continue
     if [ "$ENABLED" = "true" ]; then
       enabled=$((enabled + 1))
       ports+="${LISTEN_PORT} "
+      [ "$FAILOVER" = "true" ] && failover_n=$((failover_n + 1))
     else
       disabled=$((disabled + 1))
     fi
@@ -1444,6 +1448,7 @@ show_brief_status() {
   if [ $((enabled + disabled)) -gt 0 ]; then
     echo -e "转发规则: ${GREEN}$enabled${NC} 启用 / ${YELLOW}$disabled${NC} 禁用 / 共 $((enabled + disabled)) 条"
     [ -n "$ports" ] && echo -e "入口端口: $ports"
+    [ "$failover_n" -gt 0 ] && echo -e "故障转移: ${GREEN}$failover_n${NC} 条开启"
   else
     echo -e "转发规则: ${BLUE}暂无${NC}"
   fi
@@ -1474,12 +1479,12 @@ main_menu() {
       echo -e "${YELLOW}已禁用的规则:${NC}"
       for id in $disabled_ids; do rule_line "$id"; done
     fi
-    [ -z "$ids" ] && echo -e "${BLUE}暂无配置${NC}"
+    [ -z "$ids" ] && echo -e "${BLUE}暂无规则${NC}"
     echo ""
     echo "请选择操作:"
     echo -e "${GREEN}1.${NC} 添加转发规则"
     echo -e "${GREEN}2.${NC} 编辑现有规则"
-    echo -e "${GREEN}3.${NC} 删除配置"
+    echo -e "${GREEN}3.${NC} 删除规则"
     echo -e "${GREEN}4.${NC} 启用/禁用规则"
     echo -e "${BLUE}5.${NC} 故障转移"
     echo -e "${BLUE}6.${NC} 查看运行状态"
@@ -1492,9 +1497,9 @@ main_menu() {
     case "$o" in
       "") continue ;;
       1) add_rule_wizard ;;
-      2) id=$(pick_rule) && edit_rule_menu "$id" ;;
-      3) id=$(pick_rule) && delete_rule "$id" ;;
-      4) id=$(pick_rule) && toggle_rule "$id" ;;
+      2) id=$(pick_rule noprint) && edit_rule_menu "$id" ;;
+      3) id=$(pick_rule noprint) && delete_rule "$id" ;;
+      4) id=$(pick_rule noprint) && toggle_rule "$id" ;;
       5) failover_menu ;;
       6) show_status pause ;;
       7) apply_nft; pause ;;
