@@ -839,6 +839,22 @@ rule_line() {
   fi
 }
 
+health_cleanup_rule() {
+  # 在健康脚本同一把锁下清理某规则的条目，避免读改写竞争把别的条目盖掉
+  local id="$1"
+  [ -f "$HEALTH_FILE" ] || return 0
+  (
+    if command -v flock >/dev/null 2>&1; then
+      if { true >>"/run/nf-health.lock"; } 2>/dev/null; then
+        exec 8>>"/run/nf-health.lock"
+        flock -w 10 8 2>/dev/null || true
+      fi
+    fi
+    grep -v "^${id}|" "$HEALTH_FILE" > "$HEALTH_FILE.tmp.$$" || true
+    mv -f "$HEALTH_FILE.tmp.$$" "$HEALTH_FILE"
+  )
+}
+
 pick_rule() {
   # 列出规则并让用户选一个；回车返回，echo 选中的 ID
   local ids id
@@ -876,11 +892,7 @@ delete_rule() {
   rules_snapshot
   rm -f "$(rule_file "$id")"
   if commit_or_rollback; then
-    # 清理健康状态中该规则条目
-    if [ -f "$HEALTH_FILE" ]; then
-      grep -v "^${id}|" "$HEALTH_FILE" > "$HEALTH_FILE.tmp" || true
-      mv -f "$HEALTH_FILE.tmp" "$HEALTH_FILE"
-    fi
+    health_cleanup_rule "$id"
   fi
   pause
 }
@@ -1243,7 +1255,7 @@ EOF
 
 failover_menu() {
   while true; do
-    clear
+    clear 2>/dev/null || true
     echo -e "${GREEN}=== 故障转移 ===${NC}"
     echo -e "每 5 秒探活（TCP 连通 / 纯 UDP 用 nc）；连续 2 次失败摘除目标，连续 2 次成功且冷却 120 秒恢复"
     echo ""
@@ -1337,7 +1349,7 @@ show_brief_status() {
 # ─────────────────────────── 主菜单 ───────────────────────────
 main_menu() {
   while true; do
-    clear
+    clear 2>/dev/null || true
     echo -e "${GREEN}=== Nftables 端口转发管理 ===${NC}"
     echo ""
     echo -e "${BLUE}=== 当前状态 ===${NC}"
