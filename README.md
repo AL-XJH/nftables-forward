@@ -29,6 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/nftables-forward/main/instal
 ## 功能
 
 - TCP / UDP / 双协议 逐端口 DNAT，内核转发
+- **IPv6 纯 v6 转发**：目标写成 IPv6（如 `fd00::20` 或 `[fd00::20]`）时自动生成 `table ip6 nf`，入口匹配/负载均衡（numgen/jhash ip6 saddr）/回程 snat/flowtable 全套照搬 v4 逻辑；同一规则不支持 v4/v6 目标混用；有 v6 规则时自动开启 `net.ipv6.conf.all.forwarding=1`；域名目标优先 A 记录，没有 A 再用 AAAA
 - 添加规则第一步问是否设置「高级项」：选 y 才依次问 入口 IP / 入口网卡 / 出口 IP / 出口网卡（不存在的网卡名只警告不拦）；回车默认 N 直接走常规流程
 - 多目标 + 负载均衡：出口 IP 用逗号分隔多个，添加时问均衡方式（轮询 / 源 IP 哈希）和权重
 - 出口 IP（不填自动解析出口源地址写 `snat to`；解析不到时用 masquerade）、出口网卡可选

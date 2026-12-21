@@ -5,7 +5,7 @@
 # 仅做 L4 (TCP/UDP) 转发；不含加密伪装、流量统计、限速。
 set -uo pipefail
 
-SCRIPT_VERSION="v2.1.0"
+SCRIPT_VERSION="v2.2.0"
 CONF_DIR="/etc/nf"
 RULES_DIR="$CONF_DIR/rules"
 NFT_FILE="$CONF_DIR/nf.nft"
@@ -64,11 +64,47 @@ valid_ipv4() {
 }
 valid_iface() { [ -d "/sys/class/net/$1" ]; }
 valid_iface_name() { [[ "$1" =~ ^[A-Za-z0-9_.@:-]+$ ]]; }
+valid_ipv6() {
+  local a="$1" seg n
+  [[ "$a" == *:* ]] || return 1
+  [[ "$a" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  case "$a" in *::*::*) return 1 ;; esac
+  if [[ "$a" == *"::"* ]]; then
+    n=0
+    local left="${a%%::*}" right="${a#*::}"
+    if [ -n "$left" ]; then n=$((n + $(printf '%s' "$left" | awk -F: '{print NF}'))); fi
+    if [ -n "$right" ]; then n=$((n + $(printf '%s' "$right" | awk -F: '{print NF}'))); fi
+    [ "$n" -le 7 ] || return 1
+  else
+    n=$(printf '%s' "$a" | awk -F: '{print NF}')
+    [ "$n" -eq 8 ] || return 1
+  fi
+  for seg in $(printf '%s' "$a" | tr ':' ' '); do
+    [[ "$seg" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+  done
+  return 0
+}
 valid_host() {
   local h="$1"
   [ -n "$h" ] || return 1
   valid_ipv4 "$h" && return 0
+  valid_ipv6 "$h" && return 0
   [[ "$h" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?\.?$ ]]
+}
+# 目标 token "host:port" / "[v6]:port" 拆成 host|port（host 不带方括号）
+split_target() {
+  local t="$1" h p
+  if [[ "$t" == '['*']'* ]]; then
+    h="${t#[}"; h="${h%%]*}"
+    p="${t#*]}"; p="${p#:}"
+  else
+    h="${t%:*}"; p="${t##*:}"
+  fi
+  printf '%s|%s\n' "$h" "$p"
+}
+format_target() {
+  # host port -> REMOTE token
+  if valid_ipv6 "$1"; then printf '[%s]:%s\n' "$1" "$2"; else printf '%s:%s\n' "$1" "$2"; fi
 }
 valid_rule_id() {
   local v="$1"
@@ -78,10 +114,10 @@ valid_rule_id() {
   [ "$n" -ge 1 ] && [ "$n" -le 255 ]
 }
 valid_target() {
-  # host:port — host 允许域名/IP，port 必须合法
+  # host:port 或 [v6]:port — host 允许 IPv4/IPv6/域名，port 必须合法
   local t="$1" h p
   [[ "$t" == *:* ]] || return 1
-  h="${t%:*}"; p="${t##*:}"
+  IFS='|' read -r h p < <(split_target "$t")
   [ -n "$h" ] && valid_port "$p" && valid_host "$h"
 }
 resolve_ipv4() {
@@ -102,6 +138,17 @@ resolve_ipv4() {
     ')
   fi
   valid_ipv4 "$ip" || return 1
+  echo "$ip"
+}
+
+resolve_ipv6() {
+  # 输出 IPv6 地址；已是 IPv6 则原样返回
+  local h="$1" ip=""
+  if valid_ipv6 "$h"; then echo "$h"; return 0; fi
+  if command -v getent >/dev/null 2>&1; then
+    ip=$(getent ahostsv6 "$h" 2>/dev/null | awk '{print $1}' | head -1)
+  fi
+  valid_ipv6 "$ip" || return 1
   echo "$ip"
 }
 
@@ -131,11 +178,13 @@ settings_save() {
 
 ip_route_src() {
   # 到目标 IP 的出口源地址；指定了出口网卡就只按该网卡查，查不到返回空（调用方回退 masquerade）
-  local ip="$1" oif="${2:-}" out=""
+  # $3 = 4 或 6（默认 4）
+  local ip="$1" oif="${2:-}" fam="${3:-4}" out="" cmd=ip
+  [ "$fam" = "6" ] && cmd="ip -6"
   if [ -n "$oif" ]; then
-    out=$(ip route get "$ip" oif "$oif" 2>/dev/null || true)
+    out=$($cmd route get "$ip" oif "$oif" 2>/dev/null || true)
   else
-    out=$(ip route get "$ip" 2>/dev/null || true)
+    out=$($cmd route get "$ip" 2>/dev/null || true)
   fi
   printf '%s\n' "$out" | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
 }
@@ -241,16 +290,17 @@ load_health() {
 # 输出: T_HOSTS[@] T_PORTS[@] T_WEIGHTS[@]  T_COUNT
 parse_targets() {
   T_HOSTS=(); T_PORTS=(); T_WEIGHTS=()
-  local -a hosts ports weights
+  local -a hosts weights
   IFS=',' read -ra hosts <<< "$REMOTE"
   if [ -n "$WEIGHTS" ]; then IFS=',' read -ra weights <<< "$WEIGHTS"; else weights=(); fi
-  local i=0 h w
+  local i=0 h w th tp
   for h in "${hosts[@]}"; do
-    h="$(echo "$h" | tr -d ' ')"
+    h="$(printf '%s' "$h" | tr -d ' ')"
     [ -n "$h" ] || continue
-    T_HOSTS+=("${h%:*}"); T_PORTS+=("${h##*:}")
+    IFS='|' read -r th tp < <(split_target "$h")
+    T_HOSTS+=("$th"); T_PORTS+=("$tp")
     w="${weights[$i]:-}"
-    w="$(echo "$w" | tr -d ' ')"
+    w="$(printf '%s' "$w" | tr -d ' ')"
     [ -n "$w" ] || w=1
     T_WEIGHTS+=("$w")
     i=$((i + 1))
@@ -262,7 +312,7 @@ parse_targets() {
 # 输出到全局变量 RENDER_PRE / RENDER_POST / RENDER_FWD（每项多行）
 build_rule_nft() {
   local id="$1"
-  RENDER_PRE=""; RENDER_POST=""; RENDER_FWD=""
+  RENDER_PRE=""; RENDER_POST=""; RENDER_FWD=""; RULE_FAMILY="ip"
   [ "$ENABLED" = "true" ] || return 0
 
   # 渲染层校验（防止手改/导入后的坏数据）
@@ -271,10 +321,12 @@ build_rule_nft() {
   case "$BALANCE" in ''|off|roundrobin|iphash) ;; *) RENDER_ERR="均衡模式非法: $BALANCE"; return 1 ;; esac
   case "$FAILOVER" in true|false) ;; *) RENDER_ERR="故障转移标记非法: $FAILOVER"; return 1 ;; esac
   valid_port "$LISTEN_PORT" || { RENDER_ERR="端口非法: $LISTEN_PORT"; return 1; }
-  if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then RENDER_ERR="入口 IP 非法: $LISTEN_IP"; return 1; fi
+  if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP" && ! valid_ipv6 "$LISTEN_IP"; then
+    RENDER_ERR="入口 IP 非法: $LISTEN_IP"; return 1
+  fi
   if [ -n "$IN_IFACE" ] && ! valid_iface_name "$IN_IFACE"; then RENDER_ERR="入口网卡名非法: $IN_IFACE"; return 1; fi
   if [ -n "$OUT_IFACE" ] && ! valid_iface_name "$OUT_IFACE"; then RENDER_ERR="出口网卡名非法: $OUT_IFACE"; return 1; fi
-  if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then RENDER_ERR="出口 IP 非法: $OUT_IP"; return 1; fi
+  if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP" && ! valid_ipv6 "$OUT_IP"; then RENDER_ERR="出口 IP 非法: $OUT_IP"; return 1; fi
 
   local mark
   mark="$(printf '0x%x' $((MARK_BASE + 10#$id)))"
@@ -283,11 +335,12 @@ build_rule_nft() {
   parse_targets
   [ "$T_COUNT" -gt 0 ] || { RENDER_ERR="没有目标"; return 1; }
 
-  # 故障转移过滤
+  # 故障转移过滤（健康状态 key 与健康脚本一致：用 REMOTE 里的 token 形式，v6 带方括号）
   local -a f_hosts=() f_ports=() f_weights=()
   local i
   for ((i = 0; i < T_COUNT; i++)); do
-    local tgt="${T_HOSTS[$i]}:${T_PORTS[$i]}"
+    local tgt
+    tgt=$(format_target "${T_HOSTS[$i]}" "${T_PORTS[$i]}")
     if [ "$FAILOVER" = "true" ] && [ "${HEALTH_STATUS["${id}|${tgt}"]:-healthy}" = "failed" ]; then
       continue
     fi
@@ -299,23 +352,52 @@ build_rule_nft() {
   fi
   local n="${#f_hosts[@]}"
 
-  # 目标地址校验 + 解析成 IPv4（nft 不支持域名）
+  # 目标地址校验 + 解析（IPv4/IPv6；域名先 A 后 AAAA）
   local -a ips=()
+  local fam="" f
   for ((i = 0; i < n; i++)); do
     if ! valid_port "${f_ports[$i]}"; then RENDER_ERR="目标端口非法: ${f_ports[$i]}"; return 1; fi
     if ! valid_host "${f_hosts[$i]}"; then RENDER_ERR="目标主机非法: ${f_hosts[$i]}"; return 1; fi
-    local rip
-    rip=$(resolve_ipv4 "${f_hosts[$i]}") || { RENDER_ERR="无法解析目标 ${f_hosts[$i]}"; return 1; }
+    local rip="" fcur
+    if valid_ipv4 "${f_hosts[$i]}"; then
+      rip="${f_hosts[$i]}"; fcur=4
+    elif valid_ipv6 "${f_hosts[$i]}"; then
+      rip="${f_hosts[$i]}"; fcur=6
+    else
+      if rip=$(resolve_ipv4 "${f_hosts[$i]}" 2>/dev/null); then fcur=4
+      elif rip=$(resolve_ipv6 "${f_hosts[$i]}" 2>/dev/null); then fcur=6
+      else RENDER_ERR="无法解析目标 ${f_hosts[$i]}"; return 1; fi
+    fi
+    if [ -z "$fam" ]; then fam="$fcur"
+    elif [ "$fam" != "$fcur" ]; then RENDER_ERR="v4/v6 目标不能混用"; return 1
+    fi
     ips+=("$rip")
   done
+  if [ "$fam" = "6" ]; then RULE_FAMILY="ip6"; else RULE_FAMILY="ip"; fi
+  local dprefix="ip daddr"; local jhash_src="ip saddr"; local local_set="@local4"; local local_ok="true"; local rs_fam="4"
+  if [ "$RULE_FAMILY" = "ip6" ]; then
+    dprefix="ip6 daddr"; jhash_src="ip6 saddr"; local_set="@local6"; local_ok="${USE_LOCAL_SET6:-false}"; rs_fam="6"
+  else
+    local_ok="${USE_LOCAL_SET4:-false}"
+  fi
+
+  # 入口 IP / 出口 IP 族必须和目标一致
+  if [ -n "$LISTEN_IP" ]; then
+    if [ "$RULE_FAMILY" = "ip6" ] && ! valid_ipv6 "$LISTEN_IP"; then RENDER_ERR="入口 IP 与目标族不一致: $LISTEN_IP"; return 1; fi
+    if [ "$RULE_FAMILY" = "ip" ] && ! valid_ipv4 "$LISTEN_IP"; then RENDER_ERR="入口 IP 与目标族不一致: $LISTEN_IP"; return 1; fi
+  fi
+  if [ -n "$OUT_IP" ]; then
+    if [ "$RULE_FAMILY" = "ip6" ] && ! valid_ipv6 "$OUT_IP"; then RENDER_ERR="出口 IP 与目标族不一致: $OUT_IP"; return 1; fi
+    if [ "$RULE_FAMILY" = "ip" ] && ! valid_ipv4 "$OUT_IP"; then RENDER_ERR="出口 IP 与目标族不一致: $OUT_IP"; return 1; fi
+  fi
 
   # 匹配段
   local match=""
   [ -n "$IN_IFACE" ] && match+="iifname \"$IN_IFACE\" "
   if [ -n "$LISTEN_IP" ]; then
-    match+="ip daddr $LISTEN_IP "
-  elif [ "${USE_LOCAL_SET:-false}" = "true" ]; then
-    match+="ip daddr @local4 "
+    match+="$dprefix $LISTEN_IP "
+  elif [ "$local_ok" = "true" ]; then
+    match+="$dprefix $local_set "
   else
     match+="fib daddr type local "
   fi
@@ -328,7 +410,11 @@ build_rule_nft() {
   # dnat 目标表达式
   local dnat
   if [ "$n" -eq 1 ]; then
-    dnat="dnat to ${ips[0]}:${f_ports[0]}"
+    if [ "$RULE_FAMILY" = "ip6" ]; then
+      dnat="dnat to [${ips[0]}]:${f_ports[0]}"
+    else
+      dnat="dnat to ${ips[0]}:${f_ports[0]}"
+    fi
   else
     local total=0 entries="" w j k
     for ((i = 0; i < n; i++)); do
@@ -344,7 +430,7 @@ build_rule_nft() {
     done
     entries="${entries%,}"
     if [ "$BALANCE" = "iphash" ]; then
-      dnat="dnat to jhash ip saddr mod $total map {$entries }"
+      dnat="dnat to jhash $jhash_src mod $total map {$entries }"
     else
       dnat="dnat to numgen inc mod $total map {$entries }"
     fi
@@ -361,7 +447,7 @@ build_rule_nft() {
     # 渲染时解析出口源 IP，写死 snat，省掉 masquerade 每包选源的路由查找
     local srcs="" s k uniq_src="" uniq_cnt=0
     for ((k = 0; k < n; k++)); do
-      s=$(ip_route_src "${ips[$k]}" "$OUT_IFACE")
+      s=$(ip_route_src "${ips[$k]}" "$OUT_IFACE" "$rs_fam")
       if [ -n "$s" ]; then srcs+="$s"$'\n'; fi
     done
     uniq_src=$(printf '%s' "$srcs" | sort -u | grep -v '^$' || true)
@@ -382,16 +468,18 @@ build_rule_nft() {
 generate_nft_body() {
   local ids id
   ids=$(list_rule_ids)
-  local pre="" post="" fwd="" rule_marks=""
+  local pre4="" post4="" fwd4="" marks4="" pre6="" post6="" fwd6="" marks6=""
   RENDER_WARNINGS=""
+  V6_USED=0
   load_health
   load_settings
 
-  # 本机 IPv4 列表（含 lo/link-local）→ set local4（替代每包 fib 查找）
-  local local_ips
-  local_ips=$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' | sed 's/ $//')
-  USE_LOCAL_SET="false"
-  if [ -n "$local_ips" ]; then USE_LOCAL_SET="true"; fi
+  # 本机地址列表 → set local4 / local6（替代每包 fib 查找）
+  local local4 local6
+  local4=$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' | sed 's/ $//')
+  local6=$(ip -6 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' | sed 's/ $//')
+  USE_LOCAL_SET4="false"; [ -n "$local4" ] && USE_LOCAL_SET4="true"
+  USE_LOCAL_SET6="false"; [ -n "$local6" ] && USE_LOCAL_SET6="true"
 
   # flowtable 设备集合
   local flow_explicit="" need_all=0 ft_devices="" ft_count=0
@@ -417,17 +505,24 @@ generate_nft_body() {
       RENDER_WARNINGS+="规则 $id: ${RENDER_ERR:-生成失败}，已跳过"$'\n'
       continue
     fi
-    [ -n "$RENDER_PRE" ] && pre+="$RENDER_PRE"$'\n'
-    [ -n "$RENDER_POST" ] && post+="$RENDER_POST"$'\n'
-    if [ -n "$RENDER_FWD" ]; then fwd+="$RENDER_FWD"$'\n'; rule_marks+="$RENDER_MARK"$'\n'; fi
+    if [ "$RULE_FAMILY" = "ip6" ]; then
+      V6_USED=1
+      [ -n "$RENDER_PRE" ] && pre6+="$RENDER_PRE"$'\n'
+      [ -n "$RENDER_POST" ] && post6+="$RENDER_POST"$'\n'
+      if [ -n "$RENDER_FWD" ]; then fwd6+="$RENDER_FWD"$'\n'; marks6+="$RENDER_MARK"$'\n'; fi
+    else
+      [ -n "$RENDER_PRE" ] && pre4+="$RENDER_PRE"$'\n'
+      [ -n "$RENDER_POST" ] && post4+="$RENDER_POST"$'\n'
+      if [ -n "$RENDER_FWD" ]; then fwd4+="$RENDER_FWD"$'\n'; marks4+="$RENDER_MARK"$'\n'; fi
+    fi
   done
 
-  # 组装 flowtable 设备：显式引用的网卡 + (有规则未限定网卡时) 所有物理网卡
+  # 组装 flowtable 设备：显式引用的网卡 + (有规则未限定网卡时) 所有非 lo 网卡
   OFFLOAD_STATUS="off"
   if [ "${OFFLOAD:-false}" = "true" ] && [ "${NOFT:-0}" != "1" ] && [ -n "$ids" ]; then
     local cand="$flow_explicit"
     if [ "$need_all" -eq 1 ]; then
-      cand+="$(ls /sys/class/net 2>/dev/null | grep -vE '^(lo|ifb.*)$' || true)"$'\n' 
+      cand+="$(ls /sys/class/net 2>/dev/null | grep -vE '^(lo|ifb.*)$' || true)"$'\n'
     fi
     ft_devices=$(printf '%s' "$cand" | grep -v '^$' | sort -u | while read -r d; do [ -d "/sys/class/net/$d" ] && echo "$d"; done | tr '\n' ',' | sed 's/,$//; s/,/, /g')
     ft_count=$(printf '%s' "$ft_devices" | tr ',' '\n' | grep -c . || true)
@@ -445,26 +540,53 @@ generate_nft_body() {
       "table ip $TABLE" \
       "delete table ip $TABLE" \
       "table ip $TABLE {"
-    if [ "$USE_LOCAL_SET" = "true" ]; then
-      printf '    set local4 {\n        type ipv4_addr;\n        elements = { %s }\n    }\n' "$(printf '%s' "$local_ips" | sed 's/ /, /g')"
+    if [ "$USE_LOCAL_SET4" = "true" ]; then
+      printf '    set local4 {\n        type ipv4_addr;\n        elements = { %s }\n    }\n' "$(printf '%s' "$local4" | sed 's/ /, /g')"
     fi
-    if [ -n "$ft_devices" ]; then
+    if [ -n "$ft_devices" ] && [ -n "$pre4$post4$fwd4" ]; then
       printf '    flowtable ft {\n        hook ingress priority filter;\n        devices = { %s }\n    }\n' "$ft_devices"
       local flow_adds="" _m
-      while read -r _m; do [ -n "$_m" ] && flow_adds+="        ct mark $_m ct state established,related flow add @ft"$'\n'; done <<< "$rule_marks"
-      fwd="$flow_adds$fwd"
+      while read -r _m; do [ -n "$_m" ] && flow_adds+="        ct mark $_m ct state established,related flow add @ft"$'\n'; done <<< "$marks4"
+      fwd4="$flow_adds$fwd4"
     fi
     printf '%s\n' \
       "    chain prerouting {" \
       "        type nat hook prerouting priority dstnat; policy accept;" \
-      "${pre}    }" \
+      "${pre4}    }" \
       "    chain postrouting {" \
       "        type nat hook postrouting priority srcnat; policy accept;" \
-      "${post}    }" \
+      "${post4}    }" \
       "    chain forward {" \
       "        type filter hook forward priority filter; policy accept;" \
-      "${fwd}    }" \
+      "${fwd4}    }" \
       "}"
+
+    # IPv6：删除旧表；有 v6 规则时重建
+    printf '%s\n' "table ip6 $TABLE" "delete table ip6 $TABLE"
+    if [ "$V6_USED" = "1" ]; then
+      printf '%s\n' "table ip6 $TABLE {"
+      if [ "$USE_LOCAL_SET6" = "true" ]; then
+        printf '    set local6 {\n        type ipv6_addr;\n        elements = { %s }\n    }\n' "$(printf '%s' "$local6" | sed 's/ /, /g')"
+      fi
+      local ft6_used=""
+      if [ -n "$ft_devices" ]; then
+        printf '    flowtable ft {\n        hook ingress priority filter;\n        devices = { %s }\n    }\n' "$ft_devices"
+        local flow_adds6="" _m6
+        while read -r _m6; do [ -n "$_m6" ] && flow_adds6+="        ct mark $_m6 ct state established,related flow add @ft"$'\n'; done <<< "$marks6"
+        fwd6="$flow_adds6$fwd6"
+      fi
+      printf '%s\n' \
+        "    chain prerouting {" \
+        "        type nat hook prerouting priority dstnat; policy accept;" \
+        "${pre6}    }" \
+        "    chain postrouting {" \
+        "        type nat hook postrouting priority srcnat; policy accept;" \
+        "${post6}    }" \
+        "    chain forward {" \
+        "        type filter hook forward priority filter; policy accept;" \
+        "${fwd6}    }" \
+        "}"
+    fi
   }
 }
 
@@ -541,6 +663,7 @@ apply_nft() {
 
   if [ "$rc" -eq 0 ]; then
     ensure_forward_accept "$quiet"
+    [ "${V6_USED:-0}" = "1" ] && ensure_v6_forward "$quiet"
   fi
 
   if [ "$have_lock" = "1" ]; then
@@ -551,6 +674,22 @@ apply_nft() {
 }
 
 table_exists() { nft list table ip "$TABLE" >/dev/null 2>&1; }
+
+ensure_v6_forward() {
+  # 有 IPv6 转发规则时确保内核开了 IPv6 forwarding（不改安装期的全局设置，只在用得到时开）
+  local quiet="${1:-}"
+  local cur
+  cur=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo "")
+  [ "$cur" = "1" ] && return 0
+  sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true
+  cur=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo "")
+  if [ "$cur" = "1" ]; then
+    [ -z "$quiet" ] && msg_warn "已开启 IPv6 转发（net.ipv6.conf.all.forwarding=1）"
+  else
+    [ -z "$quiet" ] && msg_warn "IPv6 转发未开启且自动开启失败，请手动 sysctl -w net.ipv6.conf.all.forwarding=1"
+  fi
+  return 0
+}
 
 nft_check_error() {
   # 统一打印 nft -c 校验失败信息 + 常见原因提示
@@ -610,22 +749,33 @@ ask_targets() {
   echo ""
   echo -e "${YELLOW}=== 出口服务器信息配置 ===${NC}"
   local def_ip="${REMOTE_IP:-}" def_port="${REMOTE_PORT:-}"
-  [ -z "$def_ip" ] && def_ip=$(echo "$REMOTE" | cut -d, -f1 | cut -d: -f1)
-  [ -z "$def_port" ] && def_port=$(echo "$REMOTE" | cut -d, -f1 | cut -d: -f2)
+  if [ -z "$def_ip" ] && [ -n "$REMOTE" ]; then
+    local _t0
+    for _t0 in $(printf '%s' "$REMOTE" | tr ',' ' '); do
+      IFS='|' read -r _h0 _p0 < <(split_target "$_t0")
+      [ -n "$def_ip" ] && def_ip+=","
+      def_ip+="$_h0"
+      [ -n "$def_port" ] || def_port="$_p0"
+    done
+  fi
   local t
   while true; do
-    rd "出口服务器的IP地址或域名(多IP用逗号分隔做负载均衡)${def_ip:+，回车默认 $def_ip}: " t
+    rd "出口服务器的IP地址或域名(多IP用逗号分隔做负载均衡；IPv6 直接写如 2001:db8::1)${def_ip:+，回车默认 $def_ip}: " t
     [ -n "$t" ] || t="$def_ip"
     t="$(echo "$t" | tr -d ' ')"
     if [ -z "$t" ]; then echo "已返回"; return 1; fi
-    local ok=1 x
+    local ok=1 x xc norm=""
     IFS=',' read -ra arr_ip <<< "$t"
     for x in "${arr_ip[@]}"; do
-      if ! valid_host "$x"; then
+      xc="${x//[/}"; xc="${xc//]/}"
+      if ! valid_host "$xc"; then
         echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
+      else
+        [ -n "$norm" ] && norm+=","
+        norm+="$xc"
       fi
     done
-    [ "$ok" -eq 1 ] && { REMOTE_IP="$t"; break; }
+    [ "$ok" -eq 1 ] && { REMOTE_IP="$norm"; break; }
   done
   while true; do
     rd "出口服务器的监听端口${def_port:+，回车默认 $def_port}: " t
@@ -633,12 +783,14 @@ ask_targets() {
     if valid_port "$t"; then REMOTE_PORT="$t"; break; fi
     echo -e "${RED}无效端口号，请输入 1-65535${NC}"
   done
-  # 组装 REMOTE 列表
+  # 组装 REMOTE 列表（IPv6 用 [addr]:port 形式）
   REMOTE=""
   IFS=',' read -ra arr_ip <<< "$REMOTE_IP"
   for x in "${arr_ip[@]}"; do
+    local tok
+    tok=$(format_target "$x" "$REMOTE_PORT")
     [ -n "$REMOTE" ] && REMOTE+=","
-    REMOTE+="$x:$REMOTE_PORT"
+    REMOTE+="$tok"
   done
   local cnt="${#arr_ip[@]}" is_new="${1:-}"
   if [ "$cnt" -le 1 ]; then
@@ -732,9 +884,9 @@ validate_rule_file() {
     case "${BALANCE:-off}" in off|roundrobin|iphash|'') ;; *) echo "均衡模式非法: $BALANCE"; exit 1 ;; esac
     case "${FAILOVER:-false}" in true|false) ;; *) echo "故障转移标记非法: $FAILOVER"; exit 1 ;; esac
     valid_port "$LISTEN_PORT" || { echo "端口非法: $LISTEN_PORT"; exit 1; }
-    if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then echo "入口 IP 非法"; exit 1; fi
+    if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP" && ! valid_ipv6 "$LISTEN_IP"; then echo "入口 IP 非法"; exit 1; fi
     if [ -n "$IN_IFACE" ] && ! valid_iface_name "$IN_IFACE"; then echo "入口网卡名非法"; exit 1; fi
-    if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then echo "出口 IP 非法"; exit 1; fi
+    if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP" && ! valid_ipv6 "$OUT_IP"; then echo "出口 IP 非法"; exit 1; fi
     if [ -n "$OUT_IFACE" ] && ! valid_iface_name "$OUT_IFACE"; then echo "出口网卡名非法"; exit 1; fi
     [ -n "$REMOTE" ] || { echo "目标为空"; exit 1; }
     IFS=',' read -ra _ts <<< "$REMOTE"
@@ -765,10 +917,10 @@ add_rule_wizard() {
   local adv=""
   rd "是否设置高级项(出入口 IP / 出入口网卡)？[y/N]: " adv
   if [[ "$adv" =~ ^[Yy]$ ]]; then
-    rd "入口 IP (留空=本机任意 IPv4): " LISTEN_IP
+    rd "入口 IP (留空=本机任意；IPv4/IPv6 均可): " LISTEN_IP
     LISTEN_IP="$(echo "$LISTEN_IP" | tr -d ' ')"
-    if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP"; then
-      echo -e "${RED}IPv4 不合法，已按任意处理${NC}"; LISTEN_IP=""
+    if [ -n "$LISTEN_IP" ] && ! valid_ipv4 "$LISTEN_IP" && ! valid_ipv6 "$LISTEN_IP"; then
+      echo -e "${RED}IP 不合法，已按任意处理${NC}"; LISTEN_IP=""
     fi
     rd "入口网卡 (留空=全部，如 eth0): " IN_IFACE
     IN_IFACE="$(echo "$IN_IFACE" | tr -d ' ')"
@@ -779,10 +931,10 @@ add_rule_wizard() {
         echo -e "${YELLOW}! 本机当前没有 $IN_IFACE，仍按该网卡名写入${NC}"
       fi
     fi
-    rd "出口 IP (留空=自动选源地址): " OUT_IP
+    rd "出口 IP (留空=自动选源地址；IPv4/IPv6 均可): " OUT_IP
     OUT_IP="$(echo "$OUT_IP" | tr -d ' ')"
-    if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP"; then
-      echo -e "${RED}IPv4 不合法，已按自动处理${NC}"; OUT_IP=""
+    if [ -n "$OUT_IP" ] && ! valid_ipv4 "$OUT_IP" && ! valid_ipv6 "$OUT_IP"; then
+      echo -e "${RED}IP 不合法，已按自动处理${NC}"; OUT_IP=""
     fi
     rd "出口网卡 (留空=按路由，如 eth0): " OUT_IFACE
     OUT_IFACE="$(echo "$OUT_IFACE" | tr -d ' ')"
@@ -821,9 +973,10 @@ add_rule_wizard() {
   echo ""
   echo -e "${YELLOW}正在测试与出口服务器的连通性...${NC}"
   local _h _t _ip
-  _h="${REMOTE%%,*}"; _t="${_h##*:}"; _h="${_h%:*}"
-  _ip=$(resolve_ipv4 "$_h" 2>/dev/null || echo "$_h")
-  if ( timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$_ip" "$_t" ) >/dev/null 2>&1; then
+  IFS='|' read -r _h _t < <(split_target "${REMOTE%%,*}")
+  if valid_ipv4 "$_h" || valid_ipv6 "$_h"; then _ip="$_h"
+  else _ip=$(resolve_ipv4 "$_h" 2>/dev/null || resolve_ipv6 "$_h" 2>/dev/null || echo "$_h"); fi
+  if NF_H="$_ip" NF_P="$_t" bash -c 'timeout 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""' 2>/dev/null; then
     echo -e "${GREEN}✓ 连接测试成功！${NC}"
   else
     echo -e "${YELLOW}! 连接测试失败(出口机未启动或端口不对也能继续添加)${NC}"
@@ -1011,23 +1164,32 @@ edit_rule_menu() {
   echo ""
   echo -e "${YELLOW}=== 出口服务器信息配置 ===${NC}"
 
-  # 目标 IP（可能多个）
-  local cur_ips cur_port
-  cur_ips=$(echo "$REMOTE" | awk -F, '{for(i=1;i<=NF;i++){split($i,a,":"); printf "%s%s", (i>1?",":""), a[1]}}')
-  cur_port=$(echo "$REMOTE" | awk -F, '{split($1,a,":"); print a[2]}')
+  # 目标 IP（可能多个，IPv6 带方括号或裸写都行）
+  local cur_ips="" cur_port="" _t
+  for _t in $(printf '%s' "$REMOTE" | tr ',' ' '); do
+    local _h0 _p0
+    IFS='|' read -r _h0 _p0 < <(split_target "$_t")
+    [ -n "$cur_ips" ] && cur_ips+=","
+    cur_ips+="$_h0"
+    [ -n "$cur_port" ] || cur_port="$_p0"
+  done
   while true; do
     echo -ne "出口服务器的IP地址或域名(多IP用逗号分隔${cur_ips:+，回车默认 }${GREEN}${cur_ips}${NC}): "
     read -r v || v=""
     v="$(echo "$v" | tr -d ' ')"
     [ -n "$v" ] || v="$cur_ips"
-    local ok=1 x
+    local ok=1 x xc norm=""
     IFS=',' read -ra arr_ip <<< "$v"
     for x in "${arr_ip[@]}"; do
-      if ! valid_host "$x"; then
+      xc="${x//[/}"; xc="${xc//]/}"
+      if ! valid_host "$xc"; then
         echo -e "${RED}无效的IP地址或域名: $x${NC}"; ok=0
+      else
+        [ -n "$norm" ] && norm+=","
+        norm+="$xc"
       fi
     done
-    [ "$ok" -eq 1 ] && { REMOTE_IP="$v"; break; }
+    [ "$ok" -eq 1 ] && { REMOTE_IP="$norm"; break; }
   done
   while true; do
     echo -ne "出口服务器的监听端口(回车默认${GREEN}${cur_port}${NC}): "
@@ -1039,8 +1201,10 @@ edit_rule_menu() {
   REMOTE=""
   IFS=',' read -ra arr_ip <<< "$REMOTE_IP"
   for x in "${arr_ip[@]}"; do
+    local tok
+    tok=$(format_target "$x" "$REMOTE_PORT")
     [ -n "$REMOTE" ] && REMOTE+=","
-    REMOTE+="$x:$REMOTE_PORT"
+    REMOTE+="$tok"
   done
   local cnt="${#arr_ip[@]}"
   if [ "$cnt" -le 1 ]; then BALANCE="off"; WEIGHTS=""; FAILOVER="false"; else ask_balance "$cnt"; fi
@@ -1105,6 +1269,11 @@ show_status() {
   fi
   echo ""
   nft list table ip "$TABLE" 2>/dev/null | sed 's/^/  /'
+  if nft list table ip6 "$TABLE" >/dev/null 2>&1; then
+    echo ""
+    echo "  ---- IPv6 (table ip6 $TABLE) ----"
+    nft list table ip6 "$TABLE" 2>/dev/null | sed 's/^/  /'
+  fi
   if [ "${1:-}" != "nopause" ] && [ -t 0 ]; then pause; fi
 }
 
@@ -1185,16 +1354,16 @@ SUCC_THRESHOLD=2
 COOLDOWN=120
 
 probe() {
-  # 参数走位置传参 + 引号，避免 host 里的特殊字符被内层 bash 二次解析
+  # 通过环境变量传 host/port 给内层 bash（避免二次解析），外层独立 bash 收掉 timeout 的 Terminated 噪声
   local host="$1" port="$2"
-  ( timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" ) >/dev/null 2>&1
+  NF_H="$host" NF_P="$port" bash -c 'timeout 3 bash -c "exec 3<>\"/dev/tcp/\$NF_H/\$NF_P\""' 2>/dev/null
 }
 
 probe_udp() {
   # 纯 UDP 规则没有 TCP 握手，只能 nc -zu 粗测；没有 nc 时视为正常，不误摘除
   local host="$1" port="$2"
   command -v nc >/dev/null 2>&1 || return 0
-  ( timeout 3 nc -zu "$host" "$port" ) >/dev/null 2>&1
+  NF_H="$host" NF_P="$port" bash -c 'timeout 3 nc -zu "$NF_H" "$NF_P"' 2>/dev/null
 }
 
 load_rule_from_file() {
@@ -1249,7 +1418,12 @@ for f in "$RULES_DIR"/rule-*.conf; do
   for t in "${targets[@]}"; do
     t="$(echo "$t" | tr -d ' ')"
     [ -n "$t" ] || continue
-    host="${t%:*}"; port="${t##*:}"
+    if [[ "$t" == '['*']'* ]]; then
+      host="${t#[}"; host="${host%%]*}"
+      port="${t#*]}"; port="${port#:}"
+    else
+      host="${t%:*}"; port="${t##*:}"
+    fi
     case "$host" in ''|*[!A-Za-z0-9_.:-]*) continue ;; esac
     [[ "$port" =~ ^[0-9]+$ ]] || continue
     key="${RULE_ID}|${t}"
