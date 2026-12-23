@@ -293,6 +293,34 @@ next_rule_id() {
   echo $((MAX_RULES + 1))
 }
 
+
+renumber_rules() {
+  # 按 LISTEN_PORT 升序重排规则，并把 RULE_ID 连续编号为 1..N
+  local tmpd f id port n=0 src dst
+  tmpd=$(mktemp -d) || return 1
+  while read -r id port; do
+    src="$RULES_DIR/rule-$id.conf"
+    [ -f "$src" ] || continue
+    n=$((n + 1))
+    dst="$tmpd/rule-$n.conf"
+    sed "s/^RULE_ID=.*/RULE_ID='$n'/" "$src" > "$dst"
+    chmod 600 "$dst" 2>/dev/null || true
+  done < <(for f in "$RULES_DIR"/rule-*.conf; do
+      [ -f "$f" ] || continue
+      id="${f##*/rule-}"; id="${id%.conf}"
+      port=$(grep -m1 '^LISTEN_PORT=' "$f" | cut -d"'" -f2)
+      [[ "$port" =~ ^[0-9]+$ ]] || port=0
+      echo "$id $port"
+    done | sort -k2,2n -k1,1n)
+  if [ "$n" -gt 0 ]; then
+    rm -f "$RULES_DIR"/rule-*.conf
+    cp "$tmpd"/rule-*.conf "$RULES_DIR"/ 2>/dev/null || true
+  fi
+  rm -rf "$tmpd"
+  : > "$HEALTH_FILE" 2>/dev/null || true
+  return 0
+}
+
 # ─────────────────────────── nft 规则集生成 ───────────────────────────
 declare -A HEALTH_STATUS=()
 
@@ -1044,6 +1072,7 @@ add_rule_wizard() {
 
   rules_snapshot
   save_current_rule
+  renumber_rules
   if commit_or_rollback; then
     echo -e "${GREEN}✓ 配置已保存并生效${NC}"
   fi
@@ -1148,6 +1177,7 @@ merge_targets_into_rule() {
   if [ "$BALANCE" = "off" ] || [ -z "$BALANCE" ]; then BALANCE="roundrobin"; fi
   FAILOVER="true"
   save_current_rule
+  renumber_rules
   if commit_or_rollback; then
     local nc; nc=$(target_count)
     echo -e "${GREEN}✓ 端口 $LISTEN_PORT 已在规则 [$cid]，已合并为负载均衡组（$nc 个目标，$BALANCE）${NC}"
@@ -1266,6 +1296,7 @@ delete_rule() {
   [[ "$a" =~ ^[Yy]$ ]] || return 0
   rules_snapshot
   rm -f "$(rule_file "$id")"
+  renumber_rules
   if commit_or_rollback; then
     health_cleanup_rule "$id"
   fi
@@ -1417,6 +1448,7 @@ edit_rule_menu() {
 
   rules_snapshot
   save_current_rule
+  renumber_rules
   if commit_or_rollback; then
     echo -e "${GREEN}✓ 配置已更新${NC}"
   fi
@@ -1508,6 +1540,7 @@ import_rules() {
   fi
   if commit_or_rollback; then
     health_prune_stale
+    renumber_rules
     msg_ok "导入完成，规则数: $(list_rule_ids | wc -l)"
   else
     msg_err "导入失败，已恢复原配置"
